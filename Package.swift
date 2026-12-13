@@ -32,6 +32,10 @@ let package = Package(
                 .enableUpcomingFeature("ApproachableConcurrency"),
             ],
         ),
+        .executableTarget(
+            name: "splade_cli",
+            dependencies: ["splade_swift"]
+        ),
         .testTarget(
             name: "splade_swiftTests",
             dependencies: ["splade_swift"],

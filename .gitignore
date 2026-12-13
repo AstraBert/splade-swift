@@ -8,3 +8,4 @@ DerivedData/
 .netrc
 .env
 granite-30m/
+.swiftpm/

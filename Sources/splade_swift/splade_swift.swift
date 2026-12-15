@@ -91,6 +91,10 @@ public struct SPLADEModelLayerMapping: Sendable {
     let mlm_layernorm: ModelLayer
     let mlm_layernorm_bias: ModelLayer
     let mlm_output_bias: ModelLayer
+    let layer_count: Int
+    let hidden_size: Int
+    let intermediate_size: Int
+    let vocab_size: Int
 
     public init(
         layerCount: Int,
@@ -145,6 +149,11 @@ public struct SPLADEModelLayerMapping: Sendable {
         mlm_layernorm = ModelLayer(name: "\(headPrefix).layer_norm.weight", shape: [h])
         mlm_layernorm_bias = ModelLayer(name: "\(headPrefix).layer_norm.bias", shape: [h])
         mlm_output_bias = ModelLayer(name: "\(headPrefix).bias", shape: [vocabSize])
+
+        self.layer_count = layerCount
+        self.hidden_size = hiddenSize
+        self.intermediate_size = intermediateSize
+        self.vocab_size = vocabSize
     }
 }
 
@@ -262,6 +271,36 @@ public struct SPLADEModel {
         let type_vecs = type_table[0]
         var x = word_vecs + pos_vecs + type_vecs
         x = layerNorm(x: x, weight: model![layerMapping.embedding_layernorm.name]!, bias: model![layerMapping.embedding_layernorm_bias.name]!, eps: modelConfig.details!.layer_norm_eps)
+        // apply attention
+        for layer in 0..<layerMapping.layer_count {
+            let Wq = model![layerMapping.wq[layer].name]!
+            let bq = model![layerMapping.wq_bias[layer].name]!
+            let Wv = model![layerMapping.wv[layer].name]!
+            let bv = model![layerMapping.wv_bias[layer].name]!
+            let Wk = model![layerMapping.wk[layer].name]!
+            let bk = model![layerMapping.wk_bias[layer].name]!
+            let Wo = model![layerMapping.wo[layer].name]!
+            let bo = model![layerMapping.wo_bias[layer].name]!
+            var q = x.matmul(Wq.T) + bq
+            var k = x.matmul(Wk.T) + bk
+            var v = x.matmul(Wv.T) + bv
+            let B = q.shape[0]
+            let T = q.shape[1]
+            let H = q.shape[2]
+            let heads = modelConfig.details!.num_attention_heads
+            let headDim = modelConfig.layerMapping!.hidden_size / modelConfig.details!.num_attention_heads
+            q = q.reshaped([B, heads, T, headDim])
+            k = k.reshaped([B, heads, T, headDim])
+            v = v.reshaped([B, heads, T, headDim])
+            var scores = q.matmul(k.transposed())
+            scores = scores / sqrt(Float(headDim))
+            scores = scores + attention_mask
+            let weights = softmax(scores, axis: -1)
+            var out = weights.matmul(v.T)
+            out = out.reshaped([B, T, H])
+            out = out.matmul(Wo.T) + bo
+            x = layerNorm(x: x + out, weight: model![layerMapping.attention_layernorm[layer].name]!, bias: model![layerMapping.attention_layernorm_bias[layer].name]!, eps: modelConfig.details!.layer_norm_eps)
+        }
     }
 }
 

@@ -70,6 +70,41 @@ func benchmarkEncode(model: inout SPLADEModel, texts: [String]) async throws -> 
     )
 }
 
+// MARK: - Benchmark 3: where the time goes
+
+struct StageResult {
+    let tokenizeMilliseconds: Double
+    let modelMilliseconds: Double
+}
+
+// Same batches as benchmarkEncode, but tokenizing and the model run are timed apart (mean per batch).
+func benchmarkStages(model: inout SPLADEModel, texts: [String]) async throws -> StageResult {
+    let sortedTexts = texts.sorted { $0.count < $1.count }
+    let clock = ContinuousClock()
+    var tokenizeSeconds = 0.0
+    var modelSeconds = 0.0
+    var batchCount = 0
+    var start = 0
+    while start < sortedTexts.count {
+        let batch = Array(sortedTexts[start..<min(start + batchSize, sortedTexts.count)])
+
+        let tokenizeStart = clock.now
+        let encoded = try await model.batchEncode(texts: batch)
+        tokenizeSeconds += toSeconds(tokenizeStart.duration(to: clock.now))
+
+        let modelStart = clock.now
+        _ = try model.embedTokensBatch(input_ids: encoded.input_ids, attention_mask: encoded.mask)
+        modelSeconds += toSeconds(modelStart.duration(to: clock.now))
+
+        batchCount += 1
+        start += batchSize
+    }
+    return StageResult(
+        tokenizeMilliseconds: tokenizeSeconds / Double(batchCount) * 1000,
+        modelMilliseconds: modelSeconds / Double(batchCount) * 1000
+    )
+}
+
 // MARK: - Main
 
 func main() async throws {
@@ -98,6 +133,9 @@ func main() async throws {
             print("  throughput:    \(String(format: "%.1f", result.documentsPerSecond)) docs/s")
             print("  mean batch:    \(String(format: "%.0f", result.meanBatchMilliseconds)) ms")
             print("  slowest batch: \(String(format: "%.0f", result.slowestBatchMilliseconds)) ms")
+            let stages = try await benchmarkStages(model: &model, texts: texts)
+            print("  per batch, tokenizing: \(String(format: "%.0f", stages.tokenizeMilliseconds)) ms")
+            print("  per batch, model:      \(String(format: "%.0f", stages.modelMilliseconds)) ms")
         }
     }
 }

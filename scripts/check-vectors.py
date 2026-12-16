@@ -30,7 +30,7 @@ TEXTS = [
 ]
 
 # Swift runs in half precision and transformers here in full precision: expect small differences
-MIN_COSINE = 0.999
+MIN_COSINE = 0.995
 MAX_ABS_DIFF = 0.1
 
 

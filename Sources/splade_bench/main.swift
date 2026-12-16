@@ -2,6 +2,9 @@ import splade_swift
 import Foundation
 import MLX
 
+// Texts per embed() call: embed() sorts them by length and splits them into batches itself
+let textsPerCall = 64
+// Batch size for the stage timing below, which runs the model directly
 let batchSize = 16
 let datasetNames = ["scidocs", "fiqa", "trec-covid"]
 
@@ -41,33 +44,31 @@ func benchmarkLoad(name: SPLADEModelName, path: String) async throws -> (model: 
 
 struct EncodeResult {
     let documentsPerSecond: Double
-    let meanBatchMilliseconds: Double
-    let slowestBatchMilliseconds: Double
+    let meanCallMilliseconds: Double
+    let slowestCallMilliseconds: Double
 }
 
 func benchmarkEncode(model: inout SPLADEModel, texts: [String]) async throws -> EncodeResult {
-    // Warm-up: the first batch pays one-time costs (GPU setup), so we leave it out of the numbers.
-    _ = try await model.embed(texts: Array(texts.prefix(batchSize)))
+    // Warm-up: the first call pays one-time costs (GPU setup), so we leave it out of the numbers.
+    _ = try await model.embed(texts: Array(texts.prefix(textsPerCall)))
 
-    // Texts of similar length go in the same batch, so short texts are not padded to the length of a long one.
-    let texts = texts.sorted { $0.count < $1.count }
-
+    // The texts stay in file order: sorting them by length is embed()'s job.
     let clock = ContinuousClock()
-    var batchSeconds: [Double] = []
+    var callSeconds: [Double] = []
     var start = 0
     while start < texts.count {
-        let batch = Array(texts[start..<min(start + batchSize, texts.count)])
-        let batchStart = clock.now
-        _ = try await model.embed(texts: batch)
-        batchSeconds.append(toSeconds(batchStart.duration(to: clock.now)))
-        start += batchSize
+        let chunk = Array(texts[start..<min(start + textsPerCall, texts.count)])
+        let callStart = clock.now
+        _ = try await model.embed(texts: chunk)
+        callSeconds.append(toSeconds(callStart.duration(to: clock.now)))
+        start += textsPerCall
     }
 
-    let total = batchSeconds.reduce(0, +)
+    let total = callSeconds.reduce(0, +)
     return EncodeResult(
         documentsPerSecond: Double(texts.count) / total,
-        meanBatchMilliseconds: total / Double(batchSeconds.count) * 1000,
-        slowestBatchMilliseconds: batchSeconds.max()! * 1000
+        meanCallMilliseconds: total / Double(callSeconds.count) * 1000,
+        slowestCallMilliseconds: callSeconds.max()! * 1000
     )
 }
 
@@ -138,10 +139,10 @@ func main() async throws {
         for dataset in datasetNames {
             let texts = try loadTexts(path: "\(dataDir)/\(dataset).jsonl")
             let result = try await benchmarkEncode(model: &model, texts: texts)
-            print("\(dataset) (\(texts.count) docs, batch size \(batchSize)):")
+            print("\(dataset) (\(texts.count) docs, \(textsPerCall) per embed call):")
             print("  throughput:    \(String(format: "%.1f", result.documentsPerSecond)) docs/s")
-            print("  mean batch:    \(String(format: "%.0f", result.meanBatchMilliseconds)) ms")
-            print("  slowest batch: \(String(format: "%.0f", result.slowestBatchMilliseconds)) ms")
+            print("  mean call:     \(String(format: "%.0f", result.meanCallMilliseconds)) ms")
+            print("  slowest call:  \(String(format: "%.0f", result.slowestCallMilliseconds)) ms")
             let stages = try await benchmarkStages(model: &model, texts: texts)
             print("  per batch, tokenizing: \(String(format: "%.0f", stages.tokenizeMilliseconds)) ms")
             print("  per batch, encoder:    \(String(format: "%.0f", stages.encoderMilliseconds)) ms")

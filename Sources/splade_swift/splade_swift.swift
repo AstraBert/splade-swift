@@ -229,6 +229,8 @@ public struct SPLADEModel {
     public var tokenizer: Tokenizer? = nil
     public var model: [String: MLXArray]? = nil
     public var maxLength: Int = 512
+    // The most padded tokens (texts in the batch x longest text) that embed() puts in one batch
+    public var maxBatchTokens: Int = 4096
     public let modelPath: String
     public var modelConfig: SPLADEModelConfig
 
@@ -262,7 +264,8 @@ public struct SPLADEModel {
         try _ensureModel()
     }
 
-    public mutating func batchEncode(texts: [String]) async throws -> (input_ids: MLXArray, mask: MLXArray) {
+    // Turns texts into token ids, cut to maxLength
+    mutating func tokenize(texts: [String]) async throws -> [[Int]] {
         if texts.count == 0 {
             throw SPLADEInferenceError.noTextsToEncode
         }
@@ -277,6 +280,11 @@ public struct SPLADEModel {
             }
             all_ids.append(ids)
         }
+        return all_ids
+    }
+
+    // Pads token ids to the longest text: returns [B, T] ids and a [B, T] mask (1 = real token, 0 = padding)
+    func pad(_ all_ids: [[Int]]) -> (input_ids: MLXArray, mask: MLXArray) {
         let longest = all_ids.map({ $0.count }).max()!
         var input_ids: [[Int32]] = []
         var attention_mask: [[Float]] = []
@@ -293,9 +301,34 @@ public struct SPLADEModel {
         }
         let flat_ids = input_ids.flatMap({$0})
         let flat_mask = attention_mask.flatMap({$0})
-        let mlx_ids = MLXArray(flat_ids, [texts.count, longest])
-        let mlx_mask = MLXArray(flat_mask, [texts.count, longest])
+        let mlx_ids = MLXArray(flat_ids, [all_ids.count, longest])
+        let mlx_mask = MLXArray(flat_mask, [all_ids.count, longest])
         return (mlx_ids, mlx_mask)
+    }
+
+    public mutating func batchEncode(texts: [String]) async throws -> (input_ids: MLXArray, mask: MLXArray) {
+        let all_ids = try await tokenize(texts: texts)
+        return pad(all_ids)
+    }
+
+    // Groups text positions into batches of similar length, so little padding is needed.
+    // A batch holds at most maxBatchTokens padded tokens (a single long text always gets its own batch).
+    func makeBatches(lengths: [Int]) -> [[Int]] {
+        let shortestFirst = lengths.indices.sorted { lengths[$0] < lengths[$1] }
+        var batches: [[Int]] = []
+        var current: [Int] = []
+        for i in shortestFirst {
+            // texts come shortest first, so text i is the longest of the batch it would join
+            if !current.isEmpty && (current.count + 1) * lengths[i] > maxBatchTokens {
+                batches.append(current)
+                current = []
+            }
+            current.append(i)
+        }
+        if !current.isEmpty {
+            batches.append(current)
+        }
+        return batches
     }
 
     // Runs the transformer layers: [B, T] token ids -> [B, T, H] hidden states
@@ -405,8 +438,16 @@ public struct SPLADEModel {
 
     public mutating func embed(texts: [String]) async throws -> [SparseVector] {
         try await load()
-        let result = try await batchEncode(texts: texts)
-        let vectors = try embedTokensBatch(input_ids: result.input_ids, attention_mask: result.mask)
+        let all_ids = try await tokenize(texts: texts)
+        var vectors = [SparseVector](repeating: SparseVector(indices: [], values: []), count: texts.count)
+        for batch in makeBatches(lengths: all_ids.map({ $0.count })) {
+            let encoded = pad(batch.map({ all_ids[$0] }))
+            let batchVectors = try embedTokensBatch(input_ids: encoded.input_ids, attention_mask: encoded.mask)
+            // put each vector back at the position of its text, so the output order matches the input order
+            for (position, textIndex) in batch.enumerated() {
+                vectors[textIndex] = batchVectors[position]
+            }
+        }
         return vectors
     }
 }

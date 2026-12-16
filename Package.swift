@@ -36,6 +36,13 @@ let package = Package(
             name: "splade_cli",
             dependencies: ["splade_swift"]
         ),
+        .executableTarget(
+            name: "splade_bench",
+            dependencies: [
+                "splade_swift",
+                .product(name: "MLX", package: "mlx-swift"),
+            ]
+        ),
         .testTarget(
             name: "splade_swiftTests",
             dependencies: ["splade_swift"],

@@ -105,6 +105,9 @@ public struct SPLADEModelLayerMapping: Sendable {
     let layer_count: Int
     let hidden_size: Int
     let vocab_size: Int
+    let max_positions: Int
+    // first row of the position table to use: 0 for BERT, 2 for RoBERTa (rows 0-1 are reserved)
+    let position_offset: Int
 
     public init(
         layerCount: Int,
@@ -113,6 +116,7 @@ public struct SPLADEModelLayerMapping: Sendable {
         vocabSize: Int,
         maxPositions: Int,
         typeVocabSize: Int,
+        positionOffset: Int = 0,
         prefix: String,
         mlmDenseName: String,
         mlmLayerNormName: String,
@@ -165,6 +169,8 @@ public struct SPLADEModelLayerMapping: Sendable {
         self.layer_count = layerCount
         self.hidden_size = hiddenSize
         self.vocab_size = vocabSize
+        self.max_positions = maxPositions
+        self.position_offset = positionOffset
     }
 }
 
@@ -193,6 +199,7 @@ public let ModelConfig = [
         vocabSize: 50265,
         maxPositions: 514,
         typeVocabSize: 2,
+        positionOffset: 2,
         prefix: "roberta",
         mlmDenseName: "lm_head.dense",
         mlmLayerNormName: "lm_head.layer_norm",
@@ -221,10 +228,11 @@ public struct SPLADEModel {
 
     public init(modelPath: String, modelName: SPLADEModelName, maxLength: Int? = nil) throws {
         self.modelPath = modelPath
-        if maxLength != nil {
-            self.maxLength = maxLength!
-        }
         self.modelConfig = ModelConfig[modelName]!
+        let mapping = self.modelConfig.layerMapping!
+        // never ask for more positions than the table holds
+        let limit = mapping.max_positions - mapping.position_offset
+        self.maxLength = min(maxLength ?? limit, limit)
         try self.modelConfig.loadDetails(path: modelPath)
         if self.modelConfig.layerMapping == nil {
             throw SPLADEInferenceError.layerMappingNotFound
@@ -263,7 +271,7 @@ public struct SPLADEModel {
             }
             all_ids.append(ids)
         }
-        let longest = all_ids.max(by: { $0.count > $1.count })!.count
+        let longest = all_ids.map({ $0.count }).max()!
         var input_ids: [[Int32]] = []
         var attention_mask: [[Float]] = []
         for ids in all_ids {
@@ -291,10 +299,13 @@ public struct SPLADEModel {
         let position_table = model![layerMapping.position_table.name]!
         let type_table = model![layerMapping.type_table.name]!
         let word_vecs = word_table[input_ids]
-        let pos_vecs = position_table[0...input_ids.shape[1] - 1]
+        let offset = layerMapping.position_offset
+        let pos_vecs = position_table[offset..<(offset + input_ids.shape[1])]
         let type_vecs = type_table[0]
         var x = word_vecs + pos_vecs + type_vecs
         x = layerNorm(x: x, weight: model![layerMapping.embedding_layernorm.name]!, bias: model![layerMapping.embedding_layernorm_bias.name]!, eps: modelConfig.details!.layer_norm_eps)
+        // padding positions get a large negative score so softmax ignores them
+        let additiveMask = ((1 - attention_mask) * Float(-1e9)).reshaped([attention_mask.shape[0], 1, 1, attention_mask.shape[1]])
         // apply attention + feed-forward
         for layer in 0..<layerMapping.layer_count {
             let Wq = model![layerMapping.wq[layer].name]!
@@ -313,15 +324,16 @@ public struct SPLADEModel {
             let H = q.shape[2]
             let heads = modelConfig.details!.num_attention_heads
             let headDim = modelConfig.layerMapping!.hidden_size / modelConfig.details!.num_attention_heads
-            q = q.reshaped([B, heads, T, headDim])
-            k = k.reshaped([B, heads, T, headDim])
-            v = v.reshaped([B, heads, T, headDim])
-            var scores = q.matmul(k.transposed())
+            // [B, T, H] -> [B, T, heads, headDim] -> [B, heads, T, headDim]
+            q = q.reshaped([B, T, heads, headDim]).transposed(0, 2, 1, 3)
+            k = k.reshaped([B, T, heads, headDim]).transposed(0, 2, 1, 3)
+            v = v.reshaped([B, T, heads, headDim]).transposed(0, 2, 1, 3)
+            var scores = q.matmul(k.swappedAxes(-1, -2))  // [B, heads, T, T]
             scores = scores / sqrt(Float(headDim))
-            scores = scores + attention_mask
+            scores = scores + additiveMask  // [B, 1, 1, T] broadcasts over heads and queries
             let weights = softmax(scores, axis: -1)
-            var out = weights.matmul(v.T)
-            out = out.reshaped([B, T, H])
+            var out = weights.matmul(v)  // [B, heads, T, headDim]
+            out = out.transposed(0, 2, 1, 3).reshaped([B, T, H])
             out = out.matmul(Wo.T) + bo
             x = layerNorm(x: x + out, weight: model![layerMapping.attention_layernorm[layer].name]!, bias: model![layerMapping.attention_layernorm_bias[layer].name]!, eps: modelConfig.details!.layer_norm_eps)
             let W1 = model![layerMapping.w1_expand[layer].name]!
@@ -338,17 +350,19 @@ public struct SPLADEModel {
         }
 
         var h = gelu(x.matmul(model![layerMapping.mlm_dense.name]!.T) + model![layerMapping.mlm_dense_bias.name]!)
-        h = layerNorm(x: x, weight: model![layerMapping.mlm_layernorm.name]!, bias: model![layerMapping.mlm_layernorm_bias.name]!, eps: modelConfig.details!.layer_norm_eps)
+        h = layerNorm(x: h, weight: model![layerMapping.mlm_layernorm.name]!, bias: model![layerMapping.mlm_layernorm_bias.name]!, eps: modelConfig.details!.layer_norm_eps)
         let logits = h.matmul(word_table.transposed()) + model![layerMapping.mlm_output_bias.name]! // [B, T, H] @ [H, V] -> [B, T, V]
         var act = log(1 + relu(logits)) // negatives -> 0, then squash big values
         act = act * attention_mask[0..., 0..., .newAxis] // zero out padding tokens, mask [B, T] -> [B, T, 1]
         let vec = act.max(axis: 1)        // [B, V]: per vocab word, its strongest score across tokens
         var all_vectors: [SparseVector] = []
-        for row in vec {
+        let flat = vec.asArray(Float32.self)
+        let vocab = modelConfig.layerMapping!.vocab_size
+        for b in 0..<vec.shape[0] {
             var indices: [Int32] = []
             var values: [Float32] = []
-            for v in 0..<modelConfig.layerMapping!.vocab_size {
-                let val: Float32 = row[v].item()
+            for v in 0..<vocab {
+                let val = flat[b * vocab + v]
                 if val > 0.0 {
                     indices.append(Int32(v))
                     values.append(val)
@@ -369,8 +383,8 @@ public struct SPLADEModel {
 }
 
 func layerNorm(x: MLXArray, weight: MLXArray, bias: MLXArray, eps: Float) -> MLXArray {
-    let m = x.mean(axis: -1)
-    let v = x.variance(axis: -1)
+    let m = x.mean(axis: -1, keepDims: true)
+    let v = x.variance(axis: -1, keepDims: true)
     let x_hat = (x - m) / sqrt(v + eps)
     return x_hat * weight + bias
 }

@@ -3,6 +3,8 @@ import Tokenizers
 import MLX
 import MLXNN
 
+let computeType = DType.float16
+
 public func loadTokenizer(path: String) async throws -> Tokenizer {
     let modelFolder = URL(fileURLWithPath: path)
     let tokenizer = try await AutoTokenizer.from(modelFolder: modelFolder)
@@ -17,7 +19,11 @@ public func loadModel(path: String) throws -> [String: MLXArray] {
     }
     let modelPath = URL(fileURLWithPath: modelFile)
     let arrays = try MLX.loadArrays(url: modelPath)
-    return arrays
+    // Half precision is about twice as fast on the GPU and uses half the memory.
+    let converted = arrays.mapValues { $0.asType(computeType) }
+    // MLX is lazy: force the work now, so the load time is the real load time.
+    eval(converted.values)
+    return converted
 }
 
 public struct SparseVector {
@@ -305,7 +311,10 @@ public struct SPLADEModel {
         var x = word_vecs + pos_vecs + type_vecs
         x = layerNorm(x: x, weight: model![layerMapping.embedding_layernorm.name]!, bias: model![layerMapping.embedding_layernorm_bias.name]!, eps: modelConfig.details!.layer_norm_eps)
         // padding positions get a large negative score so softmax ignores them
-        let additiveMask = ((1 - attention_mask) * Float(-1e9)).reshaped([attention_mask.shape[0], 1, 1, attention_mask.shape[1]])
+        // (-1e4 instead of -1e9: float16 cannot hold very large numbers)
+        let additiveMask = ((1 - attention_mask) * Float(-1e4))
+            .reshaped([attention_mask.shape[0], 1, 1, attention_mask.shape[1]])
+            .asType(computeType)
         // apply attention + feed-forward
         for layer in 0..<layerMapping.layer_count {
             let Wq = model![layerMapping.wq[layer].name]!
@@ -328,11 +337,13 @@ public struct SPLADEModel {
             q = q.reshaped([B, T, heads, headDim]).transposed(0, 2, 1, 3)
             k = k.reshaped([B, T, heads, headDim]).transposed(0, 2, 1, 3)
             v = v.reshaped([B, T, heads, headDim]).transposed(0, 2, 1, 3)
-            var scores = q.matmul(k.swappedAxes(-1, -2))  // [B, heads, T, T]
-            scores = scores / sqrt(Float(headDim))
-            scores = scores + additiveMask  // [B, 1, 1, T] broadcasts over heads and queries
-            let weights = softmax(scores, axis: -1)
-            var out = weights.matmul(v)  // [B, heads, T, headDim]
+            // one fused GPU kernel: softmax(q k^T / sqrt(headDim) + mask) v
+            // the mask is [B, 1, 1, T]: it broadcasts over heads and queries
+            var out = MLXFast.scaledDotProductAttention(
+                queries: q, keys: k, values: v,
+                scale: 1 / sqrt(Float(headDim)),
+                mask: .array(additiveMask)
+            )  // [B, heads, T, headDim]
             out = out.transposed(0, 2, 1, 3).reshaped([B, T, H])
             out = out.matmul(Wo.T) + bo
             x = layerNorm(x: x + out, weight: model![layerMapping.attention_layernorm[layer].name]!, bias: model![layerMapping.attention_layernorm_bias[layer].name]!, eps: modelConfig.details!.layer_norm_eps)
@@ -352,9 +363,12 @@ public struct SPLADEModel {
         var h = gelu(x.matmul(model![layerMapping.mlm_dense.name]!.T) + model![layerMapping.mlm_dense_bias.name]!)
         h = layerNorm(x: h, weight: model![layerMapping.mlm_layernorm.name]!, bias: model![layerMapping.mlm_layernorm_bias.name]!, eps: modelConfig.details!.layer_norm_eps)
         let logits = h.matmul(word_table.transposed()) + model![layerMapping.mlm_output_bias.name]! // [B, T, H] @ [H, V] -> [B, T, V]
-        var act = log(1 + relu(logits)) // negatives -> 0, then squash big values
-        act = act * attention_mask[0..., 0..., .newAxis] // zero out padding tokens, mask [B, T] -> [B, T, 1]
-        let vec = act.max(axis: 1)        // [B, V]: per vocab word, its strongest score across tokens
+        var act = relu(logits) // negatives -> 0
+        act = act * attention_mask.asType(computeType)[0..., 0..., .newAxis] // zero out padding tokens, mask [B, T] -> [B, T, 1]
+        // log(1 + x) never changes which token is the strongest, so take the max first:
+        // the log then runs on [B, V] instead of the much bigger [B, T, V]
+        let strongest = act.max(axis: 1)  // [B, V]: per vocab word, its strongest score across tokens
+        let vec = log(1 + strongest.asType(.float32))
         var all_vectors: [SparseVector] = []
         let flat = vec.asArray(Float32.self)
         let vocab = modelConfig.layerMapping!.vocab_size
@@ -383,8 +397,6 @@ public struct SPLADEModel {
 }
 
 func layerNorm(x: MLXArray, weight: MLXArray, bias: MLXArray, eps: Float) -> MLXArray {
-    let m = x.mean(axis: -1, keepDims: true)
-    let v = x.variance(axis: -1, keepDims: true)
-    let x_hat = (x - m) / sqrt(v + eps)
-    return x_hat * weight + bias
+    // fused GPU kernel: (x - mean) / sqrt(variance + eps) * weight + bias
+    MLXFast.layerNorm(x, weight: weight, bias: bias, eps: eps)
 }

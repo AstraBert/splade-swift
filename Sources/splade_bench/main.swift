@@ -48,6 +48,9 @@ func benchmarkEncode(model: inout SPLADEModel, texts: [String]) async throws -> 
     // Warm-up: the first batch pays one-time costs (GPU setup), so we leave it out of the numbers.
     _ = try await model.embed(texts: Array(texts.prefix(batchSize)))
 
+    // Texts of similar length go in the same batch, so short texts are not padded to the length of a long one.
+    let texts = texts.sorted { $0.count < $1.count }
+
     let clock = ContinuousClock()
     var batchSeconds: [Double] = []
     var start = 0

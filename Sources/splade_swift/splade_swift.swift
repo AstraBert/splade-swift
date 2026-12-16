@@ -298,7 +298,8 @@ public struct SPLADEModel {
         return (mlx_ids, mlx_mask)
     }
 
-    public mutating func embedTokensBatch(input_ids: MLXArray, attention_mask: MLXArray) throws -> [SparseVector] {
+    // Runs the transformer layers: [B, T] token ids -> [B, T, H] hidden states
+    public mutating func hiddenStates(input_ids: MLXArray, attention_mask: MLXArray) throws -> MLXArray {
         try _ensureModel()
         let layerMapping = modelConfig.layerMapping!
         let word_table = model![layerMapping.word_table.name]!
@@ -360,15 +361,24 @@ public struct SPLADEModel {
             x = layerNorm(x: x + h, weight: model![layerMapping.feed_forward_layernorm[layer].name]!, bias: model![layerMapping.feed_forward_layernorm_bias[layer].name]!, eps: modelConfig.details!.layer_norm_eps)
         }
 
-        var h = gelu(x.matmul(model![layerMapping.mlm_dense.name]!.T) + model![layerMapping.mlm_dense_bias.name]!)
+        return x
+    }
+
+    // Final step: scores every token against the whole vocabulary, then keeps the strongest score per word
+    public mutating func sparseVectors(hidden x: MLXArray, attention_mask: MLXArray) throws -> [SparseVector] {
+        try _ensureModel()
+        let layerMapping = modelConfig.layerMapping!
+        let word_table = model![layerMapping.word_table.name]!
+        // addMM(bias, a, b) is a @ b + bias in one GPU kernel
+        var h = gelu(addMM(model![layerMapping.mlm_dense_bias.name]!, x, model![layerMapping.mlm_dense.name]!.T))
         h = layerNorm(x: h, weight: model![layerMapping.mlm_layernorm.name]!, bias: model![layerMapping.mlm_layernorm_bias.name]!, eps: modelConfig.details!.layer_norm_eps)
-        let logits = h.matmul(word_table.transposed()) + model![layerMapping.mlm_output_bias.name]! // [B, T, H] @ [H, V] -> [B, T, V]
-        var act = relu(logits) // negatives -> 0
-        act = act * attention_mask.asType(computeType)[0..., 0..., .newAxis] // zero out padding tokens, mask [B, T] -> [B, T, 1]
-        // log(1 + x) never changes which token is the strongest, so take the max first:
-        // the log then runs on [B, V] instead of the much bigger [B, T, V]
-        let strongest = act.max(axis: 1)  // [B, V]: per vocab word, its strongest score across tokens
-        let vec = log(1 + strongest.asType(.float32))
+        var logits = addMM(model![layerMapping.mlm_output_bias.name]!, h, word_table.T) // [B, T, H] @ [H, V] -> [B, T, V]
+        // padding tokens get a very negative score, so they never win the max below
+        let paddingPenalty = ((1 - attention_mask) * Float(-1e4)).asType(computeType)[0..., 0..., .newAxis] // [B, T, 1]
+        logits = logits + paddingPenalty
+        // relu and max give the same result in either order. Max first: relu then runs on [B, V] instead of [B, T, V]
+        let strongest = relu(logits.max(axis: 1))  // [B, V]: per vocab word, its strongest score across tokens
+        let vec = log(1 + strongest.asType(.float32)) // squash big values
         var all_vectors: [SparseVector] = []
         let flat = vec.asArray(Float32.self)
         let vocab = modelConfig.layerMapping!.vocab_size
@@ -386,6 +396,11 @@ public struct SPLADEModel {
         }
 
         return all_vectors
+    }
+
+    public mutating func embedTokensBatch(input_ids: MLXArray, attention_mask: MLXArray) throws -> [SparseVector] {
+        let hidden = try hiddenStates(input_ids: input_ids, attention_mask: attention_mask)
+        return try sparseVectors(hidden: hidden, attention_mask: attention_mask)
     }
 
     public mutating func embed(texts: [String]) async throws -> [SparseVector] {

@@ -1,5 +1,6 @@
 import splade_swift
 import Foundation
+import MLX
 
 let batchSize = 16
 let datasetNames = ["scidocs", "fiqa", "trec-covid"]
@@ -74,15 +75,17 @@ func benchmarkEncode(model: inout SPLADEModel, texts: [String]) async throws -> 
 
 struct StageResult {
     let tokenizeMilliseconds: Double
-    let modelMilliseconds: Double
+    let encoderMilliseconds: Double  // the transformer layers
+    let headMilliseconds: Double     // scoring against the vocabulary + building the sparse vectors
 }
 
-// Same batches as benchmarkEncode, but tokenizing and the model run are timed apart (mean per batch).
+// Same batches as benchmarkEncode, but each stage is timed apart (mean per batch).
 func benchmarkStages(model: inout SPLADEModel, texts: [String]) async throws -> StageResult {
     let sortedTexts = texts.sorted { $0.count < $1.count }
     let clock = ContinuousClock()
     var tokenizeSeconds = 0.0
-    var modelSeconds = 0.0
+    var encoderSeconds = 0.0
+    var headSeconds = 0.0
     var batchCount = 0
     var start = 0
     while start < sortedTexts.count {
@@ -92,16 +95,22 @@ func benchmarkStages(model: inout SPLADEModel, texts: [String]) async throws -> 
         let encoded = try await model.batchEncode(texts: batch)
         tokenizeSeconds += toSeconds(tokenizeStart.duration(to: clock.now))
 
-        let modelStart = clock.now
-        _ = try model.embedTokensBatch(input_ids: encoded.input_ids, attention_mask: encoded.mask)
-        modelSeconds += toSeconds(modelStart.duration(to: clock.now))
+        let encoderStart = clock.now
+        let hidden = try model.hiddenStates(input_ids: encoded.input_ids, attention_mask: encoded.mask)
+        eval(hidden)  // MLX is lazy: this makes the GPU do the work now, so we time it here
+        encoderSeconds += toSeconds(encoderStart.duration(to: clock.now))
+
+        let headStart = clock.now
+        _ = try model.sparseVectors(hidden: hidden, attention_mask: encoded.mask)
+        headSeconds += toSeconds(headStart.duration(to: clock.now))
 
         batchCount += 1
         start += batchSize
     }
     return StageResult(
         tokenizeMilliseconds: tokenizeSeconds / Double(batchCount) * 1000,
-        modelMilliseconds: modelSeconds / Double(batchCount) * 1000
+        encoderMilliseconds: encoderSeconds / Double(batchCount) * 1000,
+        headMilliseconds: headSeconds / Double(batchCount) * 1000
     )
 }
 
@@ -135,7 +144,8 @@ func main() async throws {
             print("  slowest batch: \(String(format: "%.0f", result.slowestBatchMilliseconds)) ms")
             let stages = try await benchmarkStages(model: &model, texts: texts)
             print("  per batch, tokenizing: \(String(format: "%.0f", stages.tokenizeMilliseconds)) ms")
-            print("  per batch, model:      \(String(format: "%.0f", stages.modelMilliseconds)) ms")
+            print("  per batch, encoder:    \(String(format: "%.0f", stages.encoderMilliseconds)) ms")
+            print("  per batch, head:       \(String(format: "%.0f", stages.headMilliseconds)) ms")
         }
     }
 }

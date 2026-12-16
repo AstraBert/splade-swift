@@ -38,7 +38,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "splade_bench",
-            dependencies: ["splade_swift"]
+            dependencies: [
+                "splade_swift",
+                .product(name: "MLX", package: "mlx-swift"),
+            ]
         ),
         .testTarget(
             name: "splade_swiftTests",

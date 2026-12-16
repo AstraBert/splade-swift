@@ -1,6 +1,7 @@
 import Foundation
 import Tokenizers
 import MLX
+import MLXNN
 
 public func loadTokenizer(path: String) async throws -> Tokenizer {
     let modelFolder = URL(fileURLWithPath: path)
@@ -17,6 +18,16 @@ public func loadModel(path: String) throws -> [String: MLXArray] {
     let modelPath = URL(fileURLWithPath: modelFile)
     let arrays = try MLX.loadArrays(url: modelPath)
     return arrays
+}
+
+public struct SparseVector {
+    public let indices: [Int32]
+    public let values: [Float32]
+
+    public init(indices: [Int32], values: [Float32]) {
+        self.indices = indices
+        self.values = values
+    }
 }
 
 public enum SPLADEInferenceError: Error {
@@ -93,7 +104,6 @@ public struct SPLADEModelLayerMapping: Sendable {
     let mlm_output_bias: ModelLayer
     let layer_count: Int
     let hidden_size: Int
-    let intermediate_size: Int
     let vocab_size: Int
 
     public init(
@@ -104,7 +114,9 @@ public struct SPLADEModelLayerMapping: Sendable {
         maxPositions: Int,
         typeVocabSize: Int,
         prefix: String,
-        headPrefix: String
+        mlmDenseName: String,
+        mlmLayerNormName: String,
+        mlmBiasName: String
     ) {
         let h = hiddenSize
         let ff = intermediateSize
@@ -144,15 +156,14 @@ public struct SPLADEModelLayerMapping: Sendable {
         feed_forward_layernorm_bias = perLayer("output.LayerNorm.bias", [h])
 
         // MLM head
-        mlm_dense = ModelLayer(name: "\(headPrefix).dense.weight", shape: [h, h])
-        mlm_dense_bias = ModelLayer(name: "\(headPrefix).dense.bias", shape: [h])
-        mlm_layernorm = ModelLayer(name: "\(headPrefix).layer_norm.weight", shape: [h])
-        mlm_layernorm_bias = ModelLayer(name: "\(headPrefix).layer_norm.bias", shape: [h])
-        mlm_output_bias = ModelLayer(name: "\(headPrefix).bias", shape: [vocabSize])
+        mlm_dense = ModelLayer(name: "\(mlmDenseName).weight", shape: [h, h])
+        mlm_dense_bias = ModelLayer(name: "\(mlmDenseName).bias", shape: [h])
+        mlm_layernorm = ModelLayer(name: "\(mlmLayerNormName).weight", shape: [h])
+        mlm_layernorm_bias = ModelLayer(name: "\(mlmLayerNormName).bias", shape: [h])
+        mlm_output_bias = ModelLayer(name: mlmBiasName, shape: [vocabSize])
 
         self.layer_count = layerCount
         self.hidden_size = hiddenSize
-        self.intermediate_size = intermediateSize
         self.vocab_size = vocabSize
     }
 }
@@ -183,9 +194,22 @@ public let ModelConfig = [
         maxPositions: 514,
         typeVocabSize: 2,
         prefix: "roberta",
-        headPrefix: "lm_head"
+        mlmDenseName: "lm_head.dense",
+        mlmLayerNormName: "lm_head.layer_norm",
+        mlmBiasName: "lm_head.bias"
     )),
-    SPLADEModelName.spladev3: SPLADEModelConfig(sepId: 102, clsId: 101)
+    SPLADEModelName.spladev3: SPLADEModelConfig(sepId: 102, clsId: 101, layerMapping: SPLADEModelLayerMapping(
+        layerCount: 12,
+        hiddenSize: 768,
+        intermediateSize: 3072,
+        vocabSize: 30522,
+        maxPositions: 512,
+        typeVocabSize: 2,
+        prefix: "bert",
+        mlmDenseName: "cls.predictions.transform.dense",
+        mlmLayerNormName: "cls.predictions.transform.LayerNorm",
+        mlmBiasName: "cls.predictions.bias"
+    ))
 ]
 
 public struct SPLADEModel {
@@ -260,7 +284,7 @@ public struct SPLADEModel {
         return (mlx_ids, mlx_mask)
     }
 
-    public mutating func embedTokensBatch(input_ids: MLXArray, attention_mask: MLXArray) throws {
+    public mutating func embedTokensBatch(input_ids: MLXArray, attention_mask: MLXArray) throws -> [SparseVector] {
         try _ensureModel()
         let layerMapping = modelConfig.layerMapping!
         let word_table = model![layerMapping.word_table.name]!
@@ -271,7 +295,7 @@ public struct SPLADEModel {
         let type_vecs = type_table[0]
         var x = word_vecs + pos_vecs + type_vecs
         x = layerNorm(x: x, weight: model![layerMapping.embedding_layernorm.name]!, bias: model![layerMapping.embedding_layernorm_bias.name]!, eps: modelConfig.details!.layer_norm_eps)
-        // apply attention
+        // apply attention + feed-forward
         for layer in 0..<layerMapping.layer_count {
             let Wq = model![layerMapping.wq[layer].name]!
             let bq = model![layerMapping.wq_bias[layer].name]!
@@ -300,7 +324,47 @@ public struct SPLADEModel {
             out = out.reshaped([B, T, H])
             out = out.matmul(Wo.T) + bo
             x = layerNorm(x: x + out, weight: model![layerMapping.attention_layernorm[layer].name]!, bias: model![layerMapping.attention_layernorm_bias[layer].name]!, eps: modelConfig.details!.layer_norm_eps)
+            let W1 = model![layerMapping.w1_expand[layer].name]!
+            let b1 = model![layerMapping.w1_expand_bias[layer].name]!
+            let W2 = model![layerMapping.w2_shrink[layer].name]!
+            let b2 = model![layerMapping.w2_shrink_bias[layer].name]!
+            var h = if modelConfig.details!.hidden_act == .gelu {
+                gelu(x.matmul(W1.T) + b1)
+            } else {
+                relu(x.matmul(W1.T) + b1)
+            }
+            h = h.matmul(W2.T) + b2
+            x = layerNorm(x: x + h, weight: model![layerMapping.feed_forward_layernorm[layer].name]!, bias: model![layerMapping.feed_forward_layernorm_bias[layer].name]!, eps: modelConfig.details!.layer_norm_eps)
         }
+
+        var h = gelu(x.matmul(model![layerMapping.mlm_dense.name]!.T) + model![layerMapping.mlm_dense_bias.name]!)
+        h = layerNorm(x: x, weight: model![layerMapping.mlm_layernorm.name]!, bias: model![layerMapping.mlm_layernorm_bias.name]!, eps: modelConfig.details!.layer_norm_eps)
+        let logits = h.matmul(word_table.transposed()) + model![layerMapping.mlm_output_bias.name]! // [B, T, H] @ [H, V] -> [B, T, V]
+        var act = log(1 + relu(logits)) // negatives -> 0, then squash big values
+        act = act * attention_mask[0..., 0..., .newAxis] // zero out padding tokens, mask [B, T] -> [B, T, 1]
+        let vec = act.max(axis: 1)        // [B, V]: per vocab word, its strongest score across tokens
+        var all_vectors: [SparseVector] = []
+        for row in vec {
+            var indices: [Int32] = []
+            var values: [Float32] = []
+            for v in 0..<modelConfig.layerMapping!.vocab_size {
+                let val: Float32 = row[v].item()
+                if val > 0.0 {
+                    indices.append(Int32(v))
+                    values.append(val)
+                }
+            }
+            all_vectors.append(SparseVector(indices: indices, values: values))
+        }
+
+        return all_vectors
+    }
+
+    public mutating func embed(texts: [String]) async throws -> [SparseVector] {
+        try await load()
+        let result = try await batchEncode(texts: texts)
+        let vectors = try embedTokensBatch(input_ids: result.input_ids, attention_mask: result.mask)
+        return vectors
     }
 }
 

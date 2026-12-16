@@ -93,6 +93,9 @@ public struct SPLADEModelLayerMapping: Sendable {
     let wq_bias: [ModelLayer]
     let wk_bias: [ModelLayer]
     let wv_bias: [ModelLayer]
+    // query, key and value stacked into one (made at load time, not in the model file)
+    let wqkv: [ModelLayer]
+    let wqkv_bias: [ModelLayer]
     let wo: [ModelLayer]
     let wo_bias: [ModelLayer]
     let attention_layernorm: [ModelLayer]
@@ -152,6 +155,8 @@ public struct SPLADEModelLayerMapping: Sendable {
         wk_bias = perLayer("attention.self.key.bias", [h])
         wv = perLayer("attention.self.value.weight", [h, h])
         wv_bias = perLayer("attention.self.value.bias", [h])
+        wqkv = perLayer("attention.self.qkv.weight", [3 * h, h])
+        wqkv_bias = perLayer("attention.self.qkv.bias", [3 * h])
         wo = perLayer("attention.output.dense.weight", [h, h])
         wo_bias = perLayer("attention.output.dense.bias", [h])
         attention_layernorm = perLayer("attention.output.LayerNorm.weight", [h])
@@ -258,7 +263,24 @@ public struct SPLADEModel {
     mutating func _ensureModel() throws {
         if model == nil {
             model = try loadModel(path: modelPath)
+            fuseQKV()
         }
+    }
+
+    // Stacks the query, key and value weights of each layer into one,
+    // so attention needs one matrix multiplication instead of three
+    mutating func fuseQKV() {
+        let mapping = modelConfig.layerMapping!
+        for layer in 0..<mapping.layer_count {
+            let weights = [mapping.wq[layer], mapping.wk[layer], mapping.wv[layer]]
+            let biases = [mapping.wq_bias[layer], mapping.wk_bias[layer], mapping.wv_bias[layer]]
+            model![mapping.wqkv[layer].name] = concatenated(weights.map({ model![$0.name]! }), axis: 0)  // [3H, H]
+            model![mapping.wqkv_bias[layer].name] = concatenated(biases.map({ model![$0.name]! }), axis: 0)  // [3H]
+            for part in weights + biases {
+                model![part.name] = nil  // the stacked copy replaces them
+            }
+        }
+        eval(model!.values)
     }
 
     public mutating func load() async throws {
@@ -353,17 +375,15 @@ public struct SPLADEModel {
             .asType(computeType)
         // apply attention + feed-forward
         for layer in 0..<layerMapping.layer_count {
-            let Wq = model![layerMapping.wq[layer].name]!
-            let bq = model![layerMapping.wq_bias[layer].name]!
-            let Wv = model![layerMapping.wv[layer].name]!
-            let bv = model![layerMapping.wv_bias[layer].name]!
-            let Wk = model![layerMapping.wk[layer].name]!
-            let bk = model![layerMapping.wk_bias[layer].name]!
+            let Wqkv = model![layerMapping.wqkv[layer].name]!
+            let bqkv = model![layerMapping.wqkv_bias[layer].name]!
             let Wo = model![layerMapping.wo[layer].name]!
             let bo = model![layerMapping.wo_bias[layer].name]!
-            var q = x.matmul(Wq.T) + bq
-            var k = x.matmul(Wk.T) + bk
-            var v = x.matmul(Wv.T) + bv
+            let qkv = x.matmul(Wqkv.T) + bqkv  // [B, T, 3H]
+            let parts = qkv.split(parts: 3, axis: -1)
+            var q = parts[0]
+            var k = parts[1]
+            var v = parts[2]
             let B = q.shape[0]
             let T = q.shape[1]
             let H = q.shape[2]

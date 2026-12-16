@@ -231,6 +231,8 @@ public struct SPLADEModel {
     public var maxLength: Int = 512
     // The most padded tokens (texts in the batch x longest text) that embed() puts in one batch
     public var maxBatchTokens: Int = 4096
+    // The most texts embed() puts in one batch: small batches keep the texts in a batch close in length
+    public var maxBatchTexts: Int = 16
     public let modelPath: String
     public var modelConfig: SPLADEModelConfig
 
@@ -312,14 +314,14 @@ public struct SPLADEModel {
     }
 
     // Groups text positions into batches of similar length, so little padding is needed.
-    // A batch holds at most maxBatchTokens padded tokens (a single long text always gets its own batch).
+    // A batch holds at most maxBatchTexts texts and maxBatchTokens padded tokens (a single long text always gets its own batch).
     func makeBatches(lengths: [Int]) -> [[Int]] {
         let shortestFirst = lengths.indices.sorted { lengths[$0] < lengths[$1] }
         var batches: [[Int]] = []
         var current: [Int] = []
         for i in shortestFirst {
             // texts come shortest first, so text i is the longest of the batch it would join
-            if !current.isEmpty && (current.count + 1) * lengths[i] > maxBatchTokens {
+            if !current.isEmpty && (current.count >= maxBatchTexts || (current.count + 1) * lengths[i] > maxBatchTokens) {
                 batches.append(current)
                 current = []
             }

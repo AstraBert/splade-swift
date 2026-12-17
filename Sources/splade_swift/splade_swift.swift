@@ -72,7 +72,7 @@ public func loadModelDetails(path: String) throws -> SPLADEModelDetails {
     }
     let text = try String(contentsOfFile: configFile, encoding: .utf8)
     let data = text.data(using: .utf8)!
-    let modelDetails: SPLADEModelDetails = try! JSONDecoder().decode(SPLADEModelDetails.self, from: data)
+    let modelDetails: SPLADEModelDetails = try JSONDecoder().decode(SPLADEModelDetails.self, from: data)
     return modelDetails
 }
 

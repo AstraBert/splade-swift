@@ -45,7 +45,10 @@ let package = Package(
         ),
         .testTarget(
             name: "splade_swiftTests",
-            dependencies: ["splade_swift"],
+            dependencies: [
+                "splade_swift",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
             swiftSettings: [
                 .enableUpcomingFeature("ApproachableConcurrency"),
             ],

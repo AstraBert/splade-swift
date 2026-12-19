@@ -10,6 +10,8 @@ public protocol SparseModelDetails {
 public protocol SparseModelConfig {
     associatedtype Details: SparseModelDetails
     var details: Details? { get set }
+
+    mutating func loadDetails(path: String) throws
 }
 
 public protocol SparseModel {
@@ -32,9 +34,9 @@ public protocol SparseModel {
     mutating func batchEncode(texts: [String]) async throws -> (input_ids: MLXArray, mask: MLXArray)
     func makeBatches(lengths: [Int]) -> [[Int]]
     mutating func hiddenStates(input_ids: MLXArray, attention_mask: MLXArray) throws -> MLXArray
-    mutating func sparseVectors(hidden x: MLXArray, attention_mask: MLXArray) throws -> [SparseVector]
-    mutating func embedTokensBatch(input_ids: MLXArray, attention_mask: MLXArray) throws -> [SparseVector]
-    mutating func embed(texts: [String]) async throws -> [SparseVector]
+    mutating func sparseVectors(hidden x: MLXArray, attention_mask: MLXArray, strategy: EmbeddingStrategy) throws -> [SparseVector]
+    mutating func embedTokensBatch(input_ids: MLXArray, attention_mask: MLXArray, strategy: EmbeddingStrategy) throws -> [SparseVector]
+    mutating func embed(texts: [String], strategy: EmbeddingStrategy) async throws -> [SparseVector]
 }
 
 extension SparseModel {
@@ -122,24 +124,9 @@ extension SparseModel {
         return batches
     }
 
-    public mutating func embedTokensBatch(input_ids: MLXArray, attention_mask: MLXArray) throws -> [SparseVector] {
+    public mutating func embedTokensBatch(input_ids: MLXArray, attention_mask: MLXArray, strategy: EmbeddingStrategy) throws -> [SparseVector] {
         let hidden = try hiddenStates(input_ids: input_ids, attention_mask: attention_mask)
-        return try sparseVectors(hidden: hidden, attention_mask: attention_mask)
-    }
-
-    public mutating func embed(texts: [String]) async throws -> [SparseVector] {
-        try await load()
-        let all_ids = try await tokenize(texts: texts)
-        var vectors = [SparseVector](repeating: SparseVector(indices: [], values: []), count: texts.count)
-        for batch in makeBatches(lengths: all_ids.map({ $0.count })) {
-            let encoded = pad(batch.map({ all_ids[$0] }))
-            let batchVectors = try embedTokensBatch(input_ids: encoded.input_ids, attention_mask: encoded.mask)
-            // put each vector back at the position of its text, so the output order matches the input order
-            for (position, textIndex) in batch.enumerated() {
-                vectors[textIndex] = batchVectors[position]
-            }
-        }
-        return vectors
+        return try sparseVectors(hidden: hidden, attention_mask: attention_mask, strategy: strategy)
     }
 }
 
@@ -170,6 +157,10 @@ public func loadModel(path: String, workingPrecision: DType) throws -> [String: 
     return converted
 }
 
+public enum EmbeddingStrategy {
+    case query, document
+}
+
 public struct SparseVector {
     public let indices: [Int32]
     public let values: [Float32]
@@ -183,6 +174,7 @@ public struct SparseVector {
 public enum SparseInferenceError: Error {
     case noTextsToEncode
     case layerMappingNotFound
+    case modelDetailsNotFound
 }
 
 public enum SPLADEModelName: Sendable {
@@ -190,11 +182,11 @@ public enum SPLADEModelName: Sendable {
     case spladev3
 }
 
-public struct SPLADEModelDetails: Decodable, Sendable, SparseModelDetails {
-    public enum HiddenAct: String, Decodable, Sendable {
-        case gelu, relu
-    }
+public enum HiddenAct: String, Decodable, Sendable {
+    case gelu, relu
+}
 
+public struct SPLADEModelDetails: Decodable, Sendable, SparseModelDetails {
     public let hidden_act: HiddenAct
     public let pad_token_id: Int
     public let layer_norm_eps: Float
@@ -208,7 +200,7 @@ public struct SPLADEModelDetails: Decodable, Sendable, SparseModelDetails {
     }
 }
 
-public func loadModelDetails(path: String) throws -> SPLADEModelDetails {
+public func loadModelDetails<T: SparseModelDetails & Decodable & Sendable>(path: String) throws -> T {
     let configFile = if path.hasSuffix("/") {
         "\(path)config.json"
     } else {
@@ -216,7 +208,7 @@ public func loadModelDetails(path: String) throws -> SPLADEModelDetails {
     }
     let text = try String(contentsOfFile: configFile, encoding: .utf8)
     let data = text.data(using: .utf8)!
-    let modelDetails: SPLADEModelDetails = try JSONDecoder().decode(SPLADEModelDetails.self, from: data)
+    let modelDetails: T = try JSONDecoder().decode(T.self, from: data)
     return modelDetails
 }
 
@@ -479,8 +471,8 @@ public struct SPLADEModel: SparseModel {
     }
 
     // Final step: scores every token against the whole vocabulary, then keeps the strongest score per word
-    public mutating func sparseVectors(hidden x: MLXArray, attention_mask: MLXArray) throws -> [SparseVector] {
-        try _ensureModel()
+    // strategy is ignored because SPLADE models don't have query/doc prefixes
+    public mutating func sparseVectors(hidden x: MLXArray, attention_mask: MLXArray, strategy: EmbeddingStrategy) throws -> [SparseVector] {
         let layerMapping = modelConfig.layerMapping!
         let word_table = model![layerMapping.word_table.name]!
         // addMM(bias, a, b) is a @ b + bias in one GPU kernel
@@ -511,9 +503,325 @@ public struct SPLADEModel: SparseModel {
 
         return all_vectors
     }
+
+    // here strategy is ignored, the models don't have prefixes
+    public mutating func embed(texts: [String], strategy: EmbeddingStrategy) async throws -> [SparseVector] {
+        try await load()
+        let all_ids = try await tokenize(texts: texts)
+        var vectors = [SparseVector](repeating: SparseVector(indices: [], values: []), count: texts.count)
+        for batch in makeBatches(lengths: all_ids.map({ $0.count })) {
+            let encoded = pad(batch.map({ all_ids[$0] }))
+            let batchVectors = try embedTokensBatch(input_ids: encoded.input_ids, attention_mask: encoded.mask, strategy: strategy)
+            // put each vector back at the position of its text, so the output order matches the input order
+            for (position, textIndex) in batch.enumerated() {
+                vectors[textIndex] = batchVectors[position]
+            }
+        }
+        return vectors
+    }
 }
 
 func layerNorm(x: MLXArray, weight: MLXArray, bias: MLXArray, eps: Float) -> MLXArray {
     // fused GPU kernel: (x - mean) / sqrt(variance + eps) * weight + bias
     MLXFast.layerNorm(x, weight: weight, bias: bias, eps: eps)
+}
+
+
+public struct RopeParametersInner: Decodable, Sendable {
+    public let rope_theta: Float
+    public let rope_type: String
+}
+
+public struct RopeParameters: Decodable, Sendable {
+    public let full_attention: RopeParametersInner
+    public let sliding_attention: RopeParametersInner
+}
+
+public enum LayerType: Decodable, Sendable {
+    case full_attention, sliding_layer
+}
+
+public struct SparseUpModelDetails: SparseModelDetails, Decodable, Sendable {
+    public let hidden_activation: HiddenAct
+    public let pad_token_id: Int
+    public let layer_norm_eps: Float
+    public let num_attention_heads: Int
+    public let num_hidden_layers: Int
+    public let hidden_size: Int
+    public let intermediate_size: Int
+    public let local_attention: Int
+    public let rope_parameters: RopeParameters
+    public let norm_eps: Float
+    public let logit_shift: Int
+    public let position_top_k: Int
+    public let query_prefix: String
+    public let document_prefix: String
+    public let vocab_size: Int
+    public let global_attn_every_n_layers: Int
+    public let layer_types: [LayerType]
+    public let document_max_length: Int
+    public let query_max_length: Int
+}
+
+public struct SparseUpLayerMapping: Sendable {
+    let tok_embeddings_weight: ModelLayer
+    let norm_weight: ModelLayer
+    let attn_norm_weight: [ModelLayer]
+    let attn_wqkv_weight: [ModelLayer]
+    let attn_wo_weight: [ModelLayer]
+    let mlp_norm_weight: [ModelLayer]
+    let mlp_wi_weight: [ModelLayer]
+    let mlp_wo_weight: [ModelLayer]
+    let final_norm_weight: ModelLayer
+    let head_dense_weight: ModelLayer
+    let head_norm_weight: ModelLayer
+    let decoder_bias: ModelLayer
+    let vocab_fold_index: ModelLayer
+
+    init(details: SparseUpModelDetails, modelPrefix: String = "model") {
+        self.tok_embeddings_weight = ModelLayer(name: "\(modelPrefix).embeddings.tok_embeddings.weight", shape: [details.vocab_size, details.hidden_size])
+        self.norm_weight = ModelLayer(name: "\(modelPrefix).embeddings.norm.weight", shape: [details.hidden_size])
+        var attn_norm_weight: [ModelLayer] = []
+        var attn_wqkv_weight: [ModelLayer] = []
+        var attn_wo_weight: [ModelLayer] = []
+        var mlp_norm_weight: [ModelLayer] = []
+        var mlp_wi_weight: [ModelLayer] = []
+        var mlp_wo_weight: [ModelLayer] = []
+        for i in 0..<details.num_hidden_layers {
+            attn_norm_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).attn_norm.weight", shape: [details.hidden_size]))
+            attn_wqkv_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).attn.Wqkv.weight", shape: [details.hidden_size * 3, details.hidden_size]))
+            attn_wo_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).attn.Wo.weight", shape: [details.hidden_size, details.hidden_size]))
+            mlp_norm_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).mlp_norm.weight", shape: [details.hidden_size]))
+            mlp_wi_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).mlp.Wi.weight", shape: [details.hidden_size * 3, details.hidden_size]))
+            mlp_wo_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).mlp.Wo.weight", shape: [details.hidden_size, details.intermediate_size]))
+        }
+        self.attn_norm_weight = attn_norm_weight
+        self.attn_wo_weight = attn_wo_weight
+        self.attn_wqkv_weight = attn_wqkv_weight
+        self.mlp_norm_weight = mlp_norm_weight
+        self.mlp_wi_weight = mlp_wi_weight
+        self.mlp_wo_weight = mlp_wo_weight
+        self.head_dense_weight = ModelLayer(name: "head.dense.weight", shape: [details.hidden_size, details.hidden_size])
+        self.head_norm_weight = ModelLayer(name: "head.norm.weight", shape: [details.hidden_size])
+        self.decoder_bias = ModelLayer(name: "decoder.bias", shape: [details.vocab_size])
+        self.vocab_fold_index = ModelLayer(name: "vocab_fold_index", shape: [details.vocab_size])
+        self.final_norm_weight = ModelLayer(name: "\(modelPrefix).final_norm.weight", shape: [details.hidden_size])
+    }
+}
+
+public struct SparseUpModelConfig: SparseModelConfig, Sendable {
+    public var details: SparseUpModelDetails? = nil
+    public var layerMapping: SparseUpLayerMapping? = nil
+    public var modelPrefix: String = "model"
+
+    public mutating func loadDetails(path: String) throws {
+        self.details = try loadModelDetails(path: path)
+        self.layerMapping = SparseUpLayerMapping(details: self.details!, modelPrefix: self.modelPrefix)
+    }
+
+    public init() {}
+}
+
+public enum SparseUpModelName: Sendable {
+    case sparseupv2
+}
+
+public let SparseUpModelConfigMap: [SparseUpModelName: SparseUpModelConfig] = [
+    SparseUpModelName.sparseupv2: SparseUpModelConfig()
+]
+
+public struct SparseUpModel: SparseModel {
+    public var tokenizer: Tokenizer? = nil
+    public var model: [String: MLXArray]? = nil
+    public var maxLength: Int = 8192
+    // The most padded tokens (texts in the batch x longest text) that embed() puts in one batch
+    public var maxBatchTokens: Int = 4096
+    // The most texts embed() puts in one batch: small batches keep the texts in a batch close in length
+    public var maxBatchTexts: Int = 16
+    public let modelPath: String
+    public var modelConfig: SparseUpModelConfig
+    public var workingPrecision: WorkingPrecision = .bfloat16
+    public var queryPrefixTokens: Int? = nil
+    public var docPrefixTokens: Int? = nil
+
+    public init(modelPath: String, modelName: SparseUpModelName, workingPrecision: WorkingPrecision? = nil) throws {
+        self.modelPath = modelPath
+        self.modelConfig = SparseUpModelConfigMap[modelName]!
+        try self.modelConfig.loadDetails(path: modelPath)
+        if self.modelConfig.layerMapping == nil {
+            throw SparseInferenceError.layerMappingNotFound
+        }
+        if workingPrecision != nil {
+            self.workingPrecision = workingPrecision!
+        }
+    }
+
+    public mutating func _ensureTokenizer() async throws {
+        if tokenizer == nil {
+            tokenizer = try await loadTokenizer(path: modelPath)
+        }
+        if queryPrefixTokens == nil {
+            let tokens = tokenizer!.encode(text: modelConfig.details!.query_prefix, addSpecialTokens: false)
+            queryPrefixTokens = tokens.count
+        }
+        if docPrefixTokens == nil {
+            let tokens = tokenizer!.encode(text: modelConfig.details!.document_prefix, addSpecialTokens: false)
+            docPrefixTokens = tokens.count
+        }
+    }
+
+    public mutating func hiddenStates(input_ids: MLXArray, attention_mask: MLXArray) throws -> MLXArray {
+        try _ensureModel()
+        let layerMapping = modelConfig.layerMapping!
+        let wordTable = model![layerMapping.tok_embeddings_weight.name]!
+        let penalties = computePenaltyArrays(T: input_ids.shape[1], window: modelConfig.details!.hidden_size / modelConfig.details!.num_attention_heads, attentionMask: attention_mask)
+        var x = wordTable[input_ids] // [vocab_size, hidden_size][n_batches, padded_length] -> [n_batches, padded_length, hidden_size]
+        x = MLXFast.layerNorm(x, weight: model![layerMapping.norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
+        for layer in 0..<modelConfig.details!.num_hidden_layers {
+            x = if layer == 0 {
+                // 0 has no normalization for attention
+                x
+            } else {
+                MLXFast.layerNorm(x, weight: model![layerMapping.attn_norm_weight[layer].name]!, eps: modelConfig.details!.layer_norm_eps)
+            }
+            let penalty = if layer % 3 == 0 {
+                penalties.penaltyFull
+            } else {
+                penalties.penaltyNear
+            }
+            let qkv = x.matmul(model![layerMapping.attn_wqkv_weight[layer].name]!.T)
+            let a = qkv.split(parts: 3, axis: -1)
+            var (q, k, v) = (a[0], a[1], a[2])
+            // reshape each matrix from [B, T, hidden_dim] -> [B, T, num_attention_heads, hidden_dim / num_attention_heads] -> transpose [0, 2, 1, 3]
+            q = q.reshaped(q.shape[0], q.shape[1], modelConfig.details!.num_attention_heads, q.shape[3] / modelConfig.details!.num_attention_heads)
+            q = q.transposed(0, 2, 1, 3)
+            k = k.reshaped(k.shape[0], k.shape[1], modelConfig.details!.num_attention_heads, k.shape[3] / modelConfig.details!.num_attention_heads)
+            k = k.transposed(0, 2, 1, 3)
+            v = v.reshaped(v.shape[0], v.shape[1], modelConfig.details!.num_attention_heads, v.shape[3] / modelConfig.details!.num_attention_heads)
+            v = v.transposed(0, 2, 1, 3)
+            let ropeBase = switch modelConfig.details!.layer_types[layer] {
+                case .full_attention:
+                    modelConfig.details!.rope_parameters.full_attention.rope_theta
+                case .sliding_layer:
+                    modelConfig.details!.rope_parameters.sliding_attention.rope_theta
+            }
+            // positional rotation of queries and keys
+            q = MLXFast.RoPE(q, dimensions: q.shape[3], traditional: false, base: ropeBase, scale: 1.0, offset: 0)
+            k = MLXFast.RoPE(k, dimensions: q.shape[3], traditional: false, base: ropeBase, scale: 1.0, offset: 0)
+            // apply attention
+            var out = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: 1/8, mask: .array(penalty))
+            // undo heads
+            out = out.transposed(0, 2, 1, 3).reshaped(input_ids.shape[0], input_ids.shape[1], modelConfig.details!.hidden_size)
+            out = out.matmul(model![layerMapping.attn_wo_weight[layer].name]!.T)
+            x = x + out
+            x = MLXFast.layerNorm(x, weight: model![layerMapping.mlp_norm_weight[layer].name], bias: nil, eps: modelConfig.details!.layer_norm_eps)
+            let both = x.matmul(model![layerMapping.mlp_wi_weight[layer].name]!.T)
+            let bothSplit = both.split(parts: 2, axis: -1)
+            let (signal, gate) = (bothSplit[0], bothSplit[1])
+            let feedOut = (gelu(signal) * gate).matmul(model![layerMapping.mlp_wo_weight[layer].name]!.T)
+            x = x + feedOut
+        }
+        return x
+    }
+
+    public mutating func sparseVectors(hidden x: MLXArray, attention_mask: MLXArray, strategy: EmbeddingStrategy) throws -> [SparseVector] {
+        let layerMapping = modelConfig.layerMapping!
+        let wordTable = model![layerMapping.tok_embeddings_weight.name]!
+        var h = MLXFast.layerNorm(x, weight: model![layerMapping.final_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
+        h = gelu(h.matmul(model![layerMapping.head_dense_weight.name]!))
+        h = MLXFast.layerNorm(h, weight: model![layerMapping.head_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
+        let scores = addMM(model![layerMapping.decoder_bias.name]!, h, wordTable.T)
+        var s = maximum(scores - modelConfig.details!.logit_shift, 0)
+        // keep only the 12 biggest values of each token
+        let cut = top(s, k: modelConfig.details!.position_top_k, axis: -1).min(axis: -1, keepDims: true)
+        // everything below the cut becomes 0
+        s = s * (s .>= cut)
+        let n = switch strategy {
+            case .query:
+                queryPrefixTokens!
+            case .document:
+                docPrefixTokens!
+        }
+        // exclude the prefix tokens
+        let counted = attention_mask[0..., 1...1+n]
+        s = s * counted[0..., 0..., .newAxis]
+        let result = log(1 + s.max(axis: 1)) // best score per word over all tokens -> apply log -> [B, vocab_size]
+        var folded = MLXArray.zeros(result.shape)
+        folded = folded.at[0..., model![layerMapping.vocab_fold_index.name]!].maximum(result)
+
+        var all_vectors: [SparseVector] = []
+        let flat = folded.asArray(Float32.self)
+        let vocab = modelConfig.details!.vocab_size
+        for b in 0..<folded.shape[0] {
+            var indices: [Int32] = []
+            var values: [Float32] = []
+            for v in 0..<vocab {
+                let val = flat[b * vocab + v]
+                if val > 0.0 {
+                    indices.append(Int32(v))
+                    values.append(val)
+                }
+            }
+            all_vectors.append(SparseVector(indices: indices, values: values))
+        }
+
+        return all_vectors
+    }
+
+    // here strategy is ignored, the models don't have prefixes
+    public mutating func embed(texts: [String], strategy: EmbeddingStrategy) async throws -> [SparseVector] {
+        try await load()
+        let prefix = switch strategy {
+            case .query:
+                modelConfig.details!.query_prefix
+            case .document:
+                modelConfig.details!.document_prefix
+        }
+        maxLength = switch strategy {
+            case .query:
+                modelConfig.details!.query_max_length
+            case .document:
+                modelConfig.details!.document_max_length
+        }
+        let prefixed = texts.map { (t) -> String in
+            if t.starts(with: prefix) {
+                return t
+            } else {
+                return prefix + t
+            }
+        }
+        let all_ids = try await tokenize(texts: prefixed)
+        var vectors = [SparseVector](repeating: SparseVector(indices: [], values: []), count: texts.count)
+        for batch in makeBatches(lengths: all_ids.map({ $0.count })) {
+            let encoded = pad(batch.map({ all_ids[$0] }))
+            let batchVectors = try embedTokensBatch(input_ids: encoded.input_ids, attention_mask: encoded.mask, strategy: strategy)
+            // put each vector back at the position of its text, so the output order matches the input order
+            for (position, textIndex) in batch.enumerated() {
+                vectors[textIndex] = batchVectors[position]
+            }
+        }
+        return vectors
+    }
+}
+
+func computePenaltyArrays(T: Int, window: Int, attentionMask: MLXArray) -> (penaltyFull: MLXArray, penaltyNear: MLXArray) {
+    // position of the token that looks around to find other tokens in its window
+    let i = MLXArray.arange(T)[0..., .newAxis] // [T, 1]
+    // position of the tokens that might fall within the window
+    let j = MLXArray.arange(T)[.newAxis, 0...] // [1, T]
+    // True if tokens fall within the window
+    let near = (i - j).abs() .<= window // broadcasts to [T, T]
+    // False at padding tokens
+    let real = attentionMask[0..., .newAxis, .newAxis, 0...] .== 1 // [B, 1, 1, T]
+    // padding only
+    let allowedFull = real
+    // padding + distances
+    let allowedNear = real & near[.newAxis, .newAxis, 0..., 0...]
+
+    // 0 where allowed, very negative where not -> feeds into softmax, that trasnforms
+    // into 0 whatever is very negative
+    let penaltyFull = which(allowedFull, 0, -1e4)
+    let penaltyNear = which(allowedNear, 0, -1e4)
+
+    return (penaltyFull, penaltyNear)
 }

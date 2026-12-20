@@ -50,8 +50,8 @@ splade_cli [--json] <spladev3|granite> <model_path> <texts...>
 
 | Script | What it does |
 |---|---|
-| `scripts/check-vectors.py` | Compares our vectors with transformers |
-| `scripts/benchmark-python.py` | Speed of transformers, to compare with `splade_bench` |
+| `scripts/check-vectors.py` | Compares our vectors with sentence-transformers |
+| `scripts/benchmark-python.py` | Speed of sentence-transformers, to compare with `splade_bench` |
 | `scripts/parquet-to-jsonl.py` | Turns a BEIR parquet corpus into the input of the benchmarks |
 
 ## Good to know

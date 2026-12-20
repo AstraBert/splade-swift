@@ -132,8 +132,8 @@ func benchmarkStages(model: inout any SparseModel, texts: [String]) async throws
 
 func main() async throws {
     let args = CommandLine.arguments
-    if args.count < 4 {
-        print("Usage: splade_bench <data_dir> <granite_path> <spladev3_path>")
+    if args.count < 5 {
+        print("Usage: splade_bench <data_dir> <granite_path> <spladev3_path> <sparseup_path>")
         print("<data_dir> must contain scidocs.jsonl, fiqa.jsonl and trec-covid.jsonl")
         exit(EX_USAGE)
     }
@@ -157,7 +157,9 @@ func main() async throws {
             print("  throughput:    \(String(format: "%.1f", result.documentsPerSecond)) docs/s")
             print("  mean call:     \(String(format: "%.0f", result.meanCallMilliseconds)) ms")
             print("  slowest call:  \(String(format: "%.0f", result.slowestCallMilliseconds)) ms")
-            let stages = try await benchmarkStages(model: &model, texts: texts)
+            // benchmarkStages calls the model steps directly, so embed()'s prefix is not added: do it here
+            let stageTexts = entry.name == "sparseupv2" ? texts.map { "[D] " + $0 } : texts
+            let stages = try await benchmarkStages(model: &model, texts: stageTexts)
             print("  per batch, tokenizing: \(String(format: "%.0f", stages.tokenizeMilliseconds)) ms")
             print("  per batch, encoder:    \(String(format: "%.0f", stages.encoderMilliseconds)) ms")
             print("  per batch, head:       \(String(format: "%.0f", stages.headMilliseconds)) ms")

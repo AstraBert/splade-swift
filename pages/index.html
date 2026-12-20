@@ -78,10 +78,10 @@
 # splade-swift
 xcodebuild -scheme splade_bench -configuration Release -destination 'platform=macOS' \
   -derivedDataPath .build/xcode -clonedSourcePackagesDirPath .build/xcode/SourcePackages
-./.build/xcode/Build/Products/Release/splade_bench data ./granite-30m ./splade-v3-safetensors
+./.build/xcode/Build/Products/Release/splade_bench data ./granite-30m ./splade-v3-safetensors ./linkup-sparseup-embed-v2
 
 # transformers
-./scripts/benchmark-python.py data ./granite-30m ./splade-v3-safetensors</pre>
+./scripts/benchmark-python.py data ./granite-30m ./splade-v3-safetensors ./linkup-sparseup-embed-v2</pre>
 
 <hr>
 <p class="unit">Numbers come from one run on one Mac. Expect small changes from run to run.</p>

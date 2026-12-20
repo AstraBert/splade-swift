@@ -43,7 +43,7 @@ func main() async throws {
     do {
         model = try convertNameToModel(s: modelName, path: modelPath)
     } catch SPLADECLIError.unrecognizedModelName {
-        print("Unrecognized model name \(modelName). Valid names are: 'spladev3' and 'granite'")
+        print("Unrecognized model name \(modelName). Valid names are: 'spladev3', 'granite' and 'sparseupv2'")
         exit(EX_USAGE)
     }
     try await model!.load()

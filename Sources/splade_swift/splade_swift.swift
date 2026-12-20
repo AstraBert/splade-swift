@@ -643,6 +643,7 @@ public struct SparseUpModel: SparseModel {
     public var workingPrecision: WorkingPrecision = .bfloat16
     public var queryPrefixTokens: Int? = nil
     public var docPrefixTokens: Int? = nil
+    let keepBestCompiled: (MLXArray, MLXArray, MLXArray) -> MLXArray
 
     public init(modelPath: String, modelName: SparseUpModelName, workingPrecision: WorkingPrecision? = nil) throws {
         self.modelPath = modelPath
@@ -654,6 +655,7 @@ public struct SparseUpModel: SparseModel {
         if workingPrecision != nil {
             self.workingPrecision = workingPrecision!
         }
+        self.keepBestCompiled = compile(shapeless: true, keepBest)
     }
 
     public mutating func _ensureTokenizer() async throws {
@@ -736,19 +738,15 @@ public struct SparseUpModel: SparseModel {
               attention_mask[0..., (1 + n)...],
           ], axis: 1).asType(workingPrecision.toMlxDtype())
         var best = MLX.zeros([x.shape[0], modelConfig.details!.vocab_size])
-        for start in stride(from: 0, through: x.shape[1], by: 512) {
+        for start in stride(from: 0, to: x.shape[1], by: 512) {
             let end = min(start + 512, x.shape[1])
             let piece = x[0..., start..<end]
             var h = MLXFast.layerNorm(piece, weight: model![layerMapping.final_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
             h = gelu(h.matmul(model![layerMapping.head_dense_weight.name]!.T))
             h = MLXFast.layerNorm(h, weight: model![layerMapping.head_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
             let scores = addMM(model![layerMapping.decoder_bias.name]!, h, wordTable.T)
-            var s = maximum(scores - modelConfig.details!.logit_shift, 0)
-            // keep only the `position_top_k` biggest values of each token
-            let cut = top(s, k: modelConfig.details!.position_top_k, axis: -1).min(axis: -1, keepDims: true)
-            // everything below the cut becomes 0
-            s = s * (s .>= cut)
-            s = s * counted[0..., start..<end, .newAxis]
+            let cutRaw = top(scores, k: modelConfig.details!.position_top_k, axis: -1).min(axis: -1, keepDims: true)
+            let s = keepBestCompiled(scores - modelConfig.details!.logit_shift, cutRaw - modelConfig.details!.logit_shift, counted[0..., start..<end, .newAxis])
             best = maximum(best, s.max(axis: 1).asType(.float32))
         }
         let result = log(1 + best) // best score per word over all tokens -> apply log -> [B, vocab_size]
@@ -829,4 +827,14 @@ func computePenaltyArrays(T: Int, window: Int, attentionMask: MLXArray, workingP
     let penaltyNear = which(allowedNear, 0, Float(-1e4)).asType(workingPrecision.toMlxDtype())
 
     return (penaltyFull, penaltyNear)
+}
+
+// scores and cutRaw must be sent already shifted,
+// and counted must be sent as already shrank
+func keepBest(scores: MLXArray, cutRaw: MLXArray, counted: MLXArray) -> MLXArray {
+    var s = maximum(scores, 0)
+    var cut = maximum(cutRaw, 0)
+    cut = which(counted .> 0, cut, Float.infinity)
+    s = which(s .>= cut, s, 0)
+    return s
 }

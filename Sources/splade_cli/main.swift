@@ -3,16 +3,26 @@ import Foundation
 
 enum SPLADECLIError: Error {
     case unrecognizedModelName
+    case unrecognizedPrecision
 }
 
-func convertNameToModel(s: String, path: String) throws -> any SparseModel {
+func parsePrecision(_ s: String) throws -> WorkingPrecision {
+    switch s {
+        case "float32": return .float32
+        case "float16": return .float16
+        case "bfloat16": return .bfloat16
+        default: throw SPLADECLIError.unrecognizedPrecision
+    }
+}
+
+func convertNameToModel(s: String, path: String, precision: WorkingPrecision?) throws -> any SparseModel {
     switch s {
         case "spladev3":
-            return try SPLADEModel(modelPath: path, modelName: SPLADEModelName.spladev3)
+            return try SPLADEModel(modelPath: path, modelName: SPLADEModelName.spladev3, workingPrecision: precision)
         case "granite":
-            return try SPLADEModel(modelPath: path, modelName: SPLADEModelName.ibmGranite30mSparse)
+            return try SPLADEModel(modelPath: path, modelName: SPLADEModelName.ibmGranite30mSparse, workingPrecision: precision)
         case "sparseupv2":
-            return try SparseUpModel(modelPath: path, modelName: SparseUpModelName.sparseupv2)
+            return try SparseUpModel(modelPath: path, modelName: SparseUpModelName.sparseupv2, workingPrecision: precision)
         default:
             throw SPLADECLIError.unrecognizedModelName
     }
@@ -25,23 +35,37 @@ struct VectorOutput: Encodable {
 
 func main() async throws {
     var args = Array(CommandLine.arguments.dropFirst())
-    let jsonOutput = args.first == "--json"
-    if jsonOutput {
+    var jsonOutput = false
+    var isQuery = false
+    var precision: WorkingPrecision? = nil
+    // flags come first, in any order
+    while let flag = args.first, flag.hasPrefix("--") {
         args.removeFirst()
-    }
-    let isQuery = args.first == "--query"
-    if isQuery {
-        args.removeFirst()
+        switch flag {
+            case "--json":
+                jsonOutput = true
+            case "--query":
+                isQuery = true
+            case "--precision":
+                guard !args.isEmpty, let parsed = try? parsePrecision(args.removeFirst()) else {
+                    print("--precision must be followed by 'float32', 'float16' or 'bfloat16'")
+                    exit(EX_USAGE)
+                }
+                precision = parsed
+            default:
+                print("Unknown flag \(flag)")
+                exit(EX_USAGE)
+        }
     }
     if args.count < 3 {
-        print("Usage: splade_cli [--json] [--query] <model_name: 'spladev3' or 'granite' or 'sparseupv2'> <model_path> <texts...>")
+        print("Usage: splade_cli [--json] [--query] [--precision float32|float16|bfloat16] <model_name: 'spladev3' or 'granite' or 'sparseupv2'> <model_path> <texts...>")
         exit(EX_USAGE)
     }
     let modelName = args[0]
     let modelPath = args[1]
     var model: (any SparseModel)? = nil
     do {
-        model = try convertNameToModel(s: modelName, path: modelPath)
+        model = try convertNameToModel(s: modelName, path: modelPath, precision: precision)
     } catch SPLADECLIError.unrecognizedModelName {
         print("Unrecognized model name \(modelName). Valid names are: 'spladev3', 'granite' and 'sparseupv2'")
         exit(EX_USAGE)

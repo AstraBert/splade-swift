@@ -12,14 +12,17 @@
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
 import torch
 from sentence_transformers import SparseEncoder
 from torch import Tensor
+from transformers import AutoModel
 
 Kind = Literal["query", "document"]
+Encode = Callable[[list[str], Kind], Tensor]  # texts -> dense [N, vocab]
 
 # Different lengths on purpose: Swift encodes them in one padded batch
 TEXTS = [
@@ -36,9 +39,9 @@ TEXTS = [
 # More than 512 tokens: SPARSEUP scores them in two chunks, and only it can read this much
 LONG_TEXT = " ".join(["The quick brown fox jumps over the lazy dog."] * 80)
 
-# Swift runs in half precision and the reference in full precision: expect small differences
-MIN_COSINE = 0.995
-MAX_ABS_DIFF = 0.1
+# Swift runs in full precision here, like the reference: only the code can make a difference
+MIN_COSINE = 0.9999
+MAX_ABS_DIFF = 0.01
 
 
 class SwiftVector(TypedDict):
@@ -68,7 +71,7 @@ class Comparison:
 
 def run_swift(binary: str, check: Check) -> list[SwiftVector]:
     """Encode the texts with splade_cli: the last line it prints is the JSON."""
-    command = [binary, "--json"]
+    command = [binary, "--json", "--precision", "float32"]
     if check.kind == "query":
         command.append("--query")
     command += [check.model_name, check.model_path, *check.texts]
@@ -76,21 +79,37 @@ def run_swift(binary: str, check: Check) -> list[SwiftVector]:
     return json.loads(output.strip().splitlines()[-1])
 
 
-def load_reference(path: str) -> SparseEncoder:
+def load_reference(path: str, model_name: str) -> Encode:
     """The same model in full precision on the CPU: the ground truth."""
-    return SparseEncoder(
+    if model_name == "sparseupv2":
+        # sentence-transformers 6 cannot run this model: its forward returns a tensor
+        model = AutoModel.from_pretrained(
+            path, trust_remote_code=True, dtype=torch.float32
+        ).eval()
+        return lambda texts, kind: model.encode(texts, kind=kind)
+
+    sparse_encoder = SparseEncoder(
         path,
         device="cpu",
         trust_remote_code=True,
         model_kwargs={"dtype": torch.float32},
     )
 
+    def encode(texts: list[str], kind: Kind) -> Tensor:
+        method = (
+            sparse_encoder.encode_query
+            if kind == "query"
+            else sparse_encoder.encode_document
+        )
+        return method(texts).to_dense()
+
+    return encode
+
 
 @torch.no_grad()
-def reference_vector(model: SparseEncoder, text: str, kind: Kind) -> Tensor:
+def reference_vector(encode: Encode, text: str, kind: Kind) -> Tensor:
     """Encode one text alone (no padding) into a dense [vocab] vector."""
-    encode = model.encode_query if kind == "query" else model.encode_document
-    return encode([text]).to_dense()[0]
+    return encode([text], kind)[0]
 
 
 def to_dense(vector: SwiftVector, vocab_size: int) -> Tensor:
@@ -113,7 +132,7 @@ def compare(reference: Tensor, swift: Tensor) -> Comparison:
 def run_check(binary: str, check: Check) -> bool:
     print(f"== {check.label} ({check.kind}s) ==")
     swift_vectors = run_swift(binary, check)
-    reference = load_reference(check.model_path)
+    reference = load_reference(check.model_path, check.model_name)
 
     all_passed = True
     for text, swift_vector in zip(check.texts, swift_vectors, strict=True):

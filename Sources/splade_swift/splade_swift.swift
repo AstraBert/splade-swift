@@ -643,6 +643,8 @@ public struct SparseUpModel: SparseModel {
     public var workingPrecision: WorkingPrecision = .bfloat16
     public var queryPrefixTokens: Int? = nil
     public var docPrefixTokens: Int? = nil
+    public let nBlocks: Int
+    public let blockDim: Int
     let keepBestCompiled: (MLXArray, MLXArray, MLXArray) -> MLXArray
 
     public init(modelPath: String, modelName: SparseUpModelName, workingPrecision: WorkingPrecision? = nil) throws {
@@ -658,6 +660,9 @@ public struct SparseUpModel: SparseModel {
         let shift = Float(self.modelConfig.details!.logit_shift)
         self.keepBestCompiled = compile(shapeless: true) { keepBest(scores: $0,
         cutRaw: $1, counted: $2, shift: shift) }
+        let cut = cutToNBlocks(vocabSize: self.modelConfig.details!.vocab_size)
+        self.nBlocks = cut.n
+        self.blockDim = cut.count
     }
 
     public mutating func _ensureTokenizer() async throws {
@@ -747,7 +752,10 @@ public struct SparseUpModel: SparseModel {
             h = gelu(h.matmul(model![layerMapping.head_dense_weight.name]!.T))
             h = MLXFast.layerNorm(h, weight: model![layerMapping.head_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
             let scores = addMM(model![layerMapping.decoder_bias.name]!, h, wordTable.T)
-            let cutRaw = top(scores, k: modelConfig.details!.position_top_k, axis: -1).min(axis: -1, keepDims: true)
+            let blocks = scores.reshaped(scores.shape[0], scores.shape[1], nBlocks, blockDim)
+            let bestInBlock = top(blocks, k: modelConfig.details!.position_top_k, axis: -1)
+            let candidates = bestInBlock.reshaped(scores.shape[0], scores.shape[1], nBlocks * modelConfig.details!.position_top_k)
+            let cutRaw = top(candidates, k: modelConfig.details!.position_top_k, axis: -1).min(axis: -1, keepDims: true)
             let s = keepBestCompiled(scores, cutRaw, counted[0..., start..<end, .newAxis])
             best = maximum(best, s.max(axis: 1).asType(.float32))
         }
@@ -839,4 +847,17 @@ func keepBest(scores: MLXArray, cutRaw: MLXArray, counted: MLXArray, shift: Floa
     cut = which(counted .> 0, cut, Float.infinity)
     s = which(s .>= cut, s, 0)
     return s
+}
+
+func cutToNBlocks(vocabSize: Int) -> (n: Int, count: Int) {
+    if vocabSize < 2048 {
+        return (1, vocabSize)
+    }
+    var i = 2;
+    while true {
+        if vocabSize % i == 0 && vocabSize / i < 2048 {
+            return (i, vocabSize / i)
+        }
+        i += 1
+    }
 }

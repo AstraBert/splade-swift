@@ -737,7 +737,8 @@ public struct SparseUpModel: SparseModel {
           ], axis: 1).asType(workingPrecision.toMlxDtype())
         var best = MLX.zeros([x.shape[0], modelConfig.details!.vocab_size])
         for start in stride(from: 0, through: x.shape[1], by: 512) {
-            let piece = x[0..., start..<start+512]
+            let end = min(start + 512, x.shape[1])
+            let piece = x[0..., start..<end]
             var h = MLXFast.layerNorm(piece, weight: model![layerMapping.final_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
             h = gelu(h.matmul(model![layerMapping.head_dense_weight.name]!.T))
             h = MLXFast.layerNorm(h, weight: model![layerMapping.head_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
@@ -747,7 +748,7 @@ public struct SparseUpModel: SparseModel {
             let cut = top(s, k: modelConfig.details!.position_top_k, axis: -1).min(axis: -1, keepDims: true)
             // everything below the cut becomes 0
             s = s * (s .>= cut)
-            s = s * counted[0..., 0..., .newAxis]
+            s = s * counted[0..., start..<end, .newAxis]
             best = maximum(best, s.max(axis: 1).asType(.float32))
         }
         let result = log(1 + best) // best score per word over all tokens -> apply log -> [B, vocab_size]

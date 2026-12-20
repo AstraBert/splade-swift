@@ -34,7 +34,7 @@ func main() async throws {
         args.removeFirst()
     }
     if args.count < 3 {
-        print("Usage: splade_cli [--json] [--query] <model_name: 'spladev3' or 'granite'> <model_path> <texts...>")
+        print("Usage: splade_cli [--json] [--query] <model_name: 'spladev3' or 'granite' or 'sparseupv2'> <model_path> <texts...>")
         exit(EX_USAGE)
     }
     let modelName = args[0]

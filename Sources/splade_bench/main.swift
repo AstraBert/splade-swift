@@ -31,11 +31,24 @@ func toSeconds(_ duration: Duration) -> Double {
 
 // MARK: - Benchmark 1: load time
 
+enum BenchmarkError: Error {
+    case unrecognizedNameError
+}
+
 // Loads the tokenizer and the weights, and returns the ready model with the time it took.
-func benchmarkLoad(name: SPLADEModelName, path: String) async throws -> (model: SPLADEModel, seconds: Double) {
+func benchmarkLoad(name: String, path: String) async throws -> (model: any SparseModel, seconds: Double) {
     let clock = ContinuousClock()
     let start = clock.now
-    var model = try SPLADEModel(modelPath: path, modelName: name)
+    var model: any SparseModel = switch name {
+        case "spladev3":
+            try SPLADEModel(modelPath: path, modelName: SPLADEModelName.spladev3)
+        case "granite":
+            try SPLADEModel(modelPath: path, modelName: SPLADEModelName.ibmGranite30mSparse)
+        case "sparseupv2":
+            try SparseUpModel(modelPath: path, modelName: SparseUpModelName.sparseupv2)
+        default:
+            throw BenchmarkError.unrecognizedNameError
+    }
     try await model.load()
     return (model, toSeconds(start.duration(to: clock.now)))
 }
@@ -48,9 +61,9 @@ struct EncodeResult {
     let slowestCallMilliseconds: Double
 }
 
-func benchmarkEncode(model: inout SPLADEModel, texts: [String]) async throws -> EncodeResult {
+func benchmarkEncode(model: inout any SparseModel, texts: [String]) async throws -> EncodeResult {
     // Warm-up: the first call pays one-time costs (GPU setup), so we leave it out of the numbers.
-    _ = try await model.embed(texts: Array(texts.prefix(textsPerCall)))
+    _ = try await model.embed(texts: Array(texts.prefix(textsPerCall)), strategy: EmbeddingStrategy.document)
 
     // The texts stay in file order: sorting them by length is embed()'s job.
     let clock = ContinuousClock()
@@ -59,7 +72,7 @@ func benchmarkEncode(model: inout SPLADEModel, texts: [String]) async throws -> 
     while start < texts.count {
         let chunk = Array(texts[start..<min(start + textsPerCall, texts.count)])
         let callStart = clock.now
-        _ = try await model.embed(texts: chunk)
+        _ = try await model.embed(texts: chunk, strategy: EmbeddingStrategy.document)
         callSeconds.append(toSeconds(callStart.duration(to: clock.now)))
         start += textsPerCall
     }
@@ -81,7 +94,7 @@ struct StageResult {
 }
 
 // Same batches as benchmarkEncode, but each stage is timed apart (mean per batch).
-func benchmarkStages(model: inout SPLADEModel, texts: [String]) async throws -> StageResult {
+func benchmarkStages(model: inout any SparseModel, texts: [String]) async throws -> StageResult {
     let sortedTexts = texts.sorted { $0.count < $1.count }
     let clock = ContinuousClock()
     var tokenizeSeconds = 0.0
@@ -102,7 +115,7 @@ func benchmarkStages(model: inout SPLADEModel, texts: [String]) async throws -> 
         encoderSeconds += toSeconds(encoderStart.duration(to: clock.now))
 
         let headStart = clock.now
-        _ = try model.sparseVectors(hidden: hidden, attention_mask: encoded.mask)
+        _ = try model.sparseVectors(hidden: hidden, attention_mask: encoded.mask, strategy: EmbeddingStrategy.document)
         headSeconds += toSeconds(headStart.duration(to: clock.now))
 
         batchCount += 1
@@ -119,15 +132,16 @@ func benchmarkStages(model: inout SPLADEModel, texts: [String]) async throws -> 
 
 func main() async throws {
     let args = CommandLine.arguments
-    if args.count < 4 {
-        print("Usage: splade_bench <data_dir> <granite_path> <spladev3_path>")
+    if args.count < 5 {
+        print("Usage: splade_bench <data_dir> <granite_path> <spladev3_path> <sparseup_path>")
         print("<data_dir> must contain scidocs.jsonl, fiqa.jsonl and trec-covid.jsonl")
         exit(EX_USAGE)
     }
     let dataDir = args[1]
-    let models: [(label: String, name: SPLADEModelName, path: String)] = [
-        ("granite-30m", .ibmGranite30mSparse, args[2]),
-        ("splade-v3", .spladev3, args[3]),
+    let models: [(label: String, name: String, path: String)] = [
+        ("granite-30m", "granite", args[2]),
+        ("splade-v3", "spladev3", args[3]),
+        ("sparseup-v2", "sparseupv2", args[4]),
     ]
 
     for entry in models {
@@ -143,7 +157,9 @@ func main() async throws {
             print("  throughput:    \(String(format: "%.1f", result.documentsPerSecond)) docs/s")
             print("  mean call:     \(String(format: "%.0f", result.meanCallMilliseconds)) ms")
             print("  slowest call:  \(String(format: "%.0f", result.slowestCallMilliseconds)) ms")
-            let stages = try await benchmarkStages(model: &model, texts: texts)
+            // benchmarkStages calls the model steps directly, so embed()'s prefix is not added: do it here
+            let stageTexts = entry.name == "sparseupv2" ? texts.map { "[D] " + $0 } : texts
+            let stages = try await benchmarkStages(model: &model, texts: stageTexts)
             print("  per batch, tokenizing: \(String(format: "%.0f", stages.tokenizeMilliseconds)) ms")
             print("  per batch, encoder:    \(String(format: "%.0f", stages.encoderMilliseconds)) ms")
             print("  per batch, head:       \(String(format: "%.0f", stages.headMilliseconds)) ms")

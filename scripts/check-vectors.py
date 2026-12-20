@@ -2,20 +2,27 @@
 #
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["torch==2.15.0", "transformers==5.27.1"]
+# dependencies = [
+#     "torch==2.15.0",
+#     "transformers==5.27.1",
+#     "sentence-transformers==6.3.0",
+# ]
 # ///
 
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import torch
+from sentence_transformers import SparseEncoder
 from torch import Tensor
-from transformers import AutoModelForMaskedLM, AutoTokenizer
-from transformers.modeling_utils import PreTrainedModel
-from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+from transformers import AutoModel
+
+Kind = Literal["query", "document"]
+Encode = Callable[[list[str], Kind], Tensor]  # texts -> dense [N, vocab]
 
 # Different lengths on purpose: Swift encodes them in one padded batch
 TEXTS = [
@@ -29,14 +36,26 @@ TEXTS = [
     "What is the capital of France?",
 ]
 
-# Swift runs in half precision and transformers here in full precision: expect small differences
-MIN_COSINE = 0.995
-MAX_ABS_DIFF = 0.1
+# More than 512 tokens: SPARSEUP scores them in two chunks, and only it can read this much
+LONG_TEXT = " ".join(["The quick brown fox jumps over the lazy dog."] * 80)
+
+# Swift runs in full precision here, like the reference: only the code can make a difference
+MIN_COSINE = 0.9999
+MAX_ABS_DIFF = 0.01
 
 
 class SwiftVector(TypedDict):
     indices: list[int]
     values: list[float]
+
+
+@dataclass
+class Check:
+    label: str
+    model_name: str  # the name splade_cli knows
+    model_path: str
+    kind: Kind
+    texts: list[str]
 
 
 @dataclass
@@ -50,27 +69,47 @@ class Comparison:
         return self.cosine >= MIN_COSINE and self.max_abs_diff <= MAX_ABS_DIFF
 
 
-def run_swift(binary: str, model_name: str, model_path: str) -> list[SwiftVector]:
-    """Encode TEXTS with splade_cli: the last line it prints is the JSON."""
-    command = [binary, "--json", model_name, model_path, *TEXTS]
+def run_swift(binary: str, check: Check) -> list[SwiftVector]:
+    """Encode the texts with splade_cli: the last line it prints is the JSON."""
+    command = [binary, "--json", "--precision", "float32"]
+    if check.kind == "query":
+        command.append("--query")
+    command += [check.model_name, check.model_path, *check.texts]
     output = subprocess.run(command, capture_output=True, text=True, check=True).stdout
     return json.loads(output.strip().splitlines()[-1])
 
 
-def load_reference(path: str) -> tuple[PreTrainedTokenizerBase, PreTrainedModel]:
-    tokenizer = AutoTokenizer.from_pretrained(path)
-    model = AutoModelForMaskedLM.from_pretrained(path).eval()  # full precision, CPU
-    return tokenizer, model
+def load_reference(path: str, model_name: str) -> Encode:
+    """The same model in full precision on the CPU: the ground truth."""
+    if model_name == "sparseupv2":
+        # sentence-transformers 6 cannot run this model: its forward returns a tensor
+        model = AutoModel.from_pretrained(
+            path, trust_remote_code=True, dtype=torch.float32
+        ).eval()
+        return lambda texts, kind: model.encode(texts, kind=kind)
+
+    sparse_encoder = SparseEncoder(
+        path,
+        device="cpu",
+        trust_remote_code=True,
+        model_kwargs={"dtype": torch.float32},
+    )
+
+    def encode(texts: list[str], kind: Kind) -> Tensor:
+        method = (
+            sparse_encoder.encode_query
+            if kind == "query"
+            else sparse_encoder.encode_document
+        )
+        return method(texts).to_dense()
+
+    return encode
 
 
 @torch.no_grad()
-def reference_vector(
-    tokenizer: PreTrainedTokenizerBase, model: PreTrainedModel, text: str
-) -> Tensor:
-    """Encode one text alone (no padding): the ground truth."""
-    inputs = tokenizer(text, truncation=True, max_length=512, return_tensors="pt")
-    logits = model(**inputs).logits[0]  # [T, V]
-    return torch.log1p(torch.relu(logits).max(dim=0).values)
+def reference_vector(encode: Encode, text: str, kind: Kind) -> Tensor:
+    """Encode one text alone (no padding) into a dense [vocab] vector."""
+    return encode([text], kind)[0]
 
 
 def to_dense(vector: SwiftVector, vocab_size: int) -> Tensor:
@@ -90,16 +129,15 @@ def compare(reference: Tensor, swift: Tensor) -> Comparison:
     )
 
 
-def check_model(binary: str, label: str, model_name: str, model_path: str) -> bool:
-    print(f"== {label} ==")
-    swift_vectors = run_swift(binary, model_name, model_path)
-    tokenizer, model = load_reference(model_path)
-    vocab_size = model.config.vocab_size
+def run_check(binary: str, check: Check) -> bool:
+    print(f"== {check.label} ({check.kind}s) ==")
+    swift_vectors = run_swift(binary, check)
+    reference = load_reference(check.model_path, check.model_name)
 
     all_passed = True
-    for text, swift_vector in zip(TEXTS, swift_vectors, strict=True):
-        reference = reference_vector(tokenizer, model, text)
-        result = compare(reference, to_dense(swift_vector, vocab_size))
+    for text, swift_vector in zip(check.texts, swift_vectors, strict=True):
+        expected = reference_vector(reference, text, check.kind)
+        result = compare(expected, to_dense(swift_vector, expected.shape[0]))
         status = "PASS" if result.passed() else "FAIL"
         print(
             f"{status}  {text[:40]!r:44} cosine {result.cosine:.5f}  max diff {result.max_abs_diff:.4f}  "
@@ -110,14 +148,21 @@ def check_model(binary: str, label: str, model_name: str, model_path: str) -> bo
 
 
 def main() -> None:
-    if len(sys.argv) < 4:
+    if len(sys.argv) < 5:
         sys.exit(
-            "Usage: check-vectors.py <splade_cli binary> <granite_path> <spladev3_path>"
+            "Usage: check-vectors.py <splade_cli binary> <granite_path> <spladev3_path> <sparseup_path>"
         )
-    binary, granite_path, spladev3_path = sys.argv[1:4]
-    granite_ok = check_model(binary, "granite-30m", "granite", granite_path)
-    spladev3_ok = check_model(binary, "splade-v3", "spladev3", spladev3_path)
-    sys.exit(0 if granite_ok and spladev3_ok else 1)
+    binary, granite_path, spladev3_path, sparseup_path = sys.argv[1:5]
+    checks = [
+        Check("granite-30m", "granite", granite_path, "document", TEXTS),
+        Check("splade-v3", "spladev3", spladev3_path, "document", TEXTS),
+        Check(
+            "sparseup-v2", "sparseupv2", sparseup_path, "document", TEXTS + [LONG_TEXT]
+        ),
+        Check("sparseup-v2", "sparseupv2", sparseup_path, "query", TEXTS),
+    ]
+    results = [run_check(binary, check) for check in checks]
+    sys.exit(0 if all(results) else 1)
 
 
 if __name__ == "__main__":

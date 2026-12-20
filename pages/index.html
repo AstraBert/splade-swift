@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>splade-swift vs transformers</title>
+<title>splade-swift vs PyTorch</title>
 <style>
   :root {
     --bg: #ffffff; --text: #1d2330; --muted: #5b6475; --line: #dfe3ea;
-    --swift: #e8590c; --python: #3b6fd4;
+    --swift: #e8590c; --python: #3b6fd4; --python-light: #9db9ea;
   }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #14171f; --text: #e8eaf0; --muted: #9aa3b5; --line: #2a303d; --swift: #ff8a4c; --python: #6f9bf0; }
+    :root { --bg: #14171f; --text: #e8eaf0; --muted: #9aa3b5; --line: #2a303d; --swift: #ff8a4c; --python: #6f9bf0; --python-light: #3f5f9c; }
   }
   body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.6 system-ui, sans-serif; }
   main { max-width: 42rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
@@ -18,7 +18,7 @@
   h2 { font-size: 1.2rem; margin: 2.5rem 0 .75rem; }
   p, li { color: var(--text); }
   .lead { color: var(--muted); font-size: 1.05rem; }
-  .legend { display: flex; gap: 1.25rem; margin: 1.25rem 0 0; font-size: .95rem; }
+  .legend { display: flex; flex-wrap: wrap; gap: .4rem 1.25rem; margin: 0 0 .5rem; font-size: .95rem; }
   .legend span::before { content: ""; display: inline-block; width: .8rem; height: .8rem; border-radius: 2px; margin-right: .4rem; background: var(--c); }
   .row { margin: 1rem 0; }
   .row-name { font-size: .95rem; color: var(--muted); margin-bottom: .2rem; }
@@ -27,6 +27,7 @@
   .bar b { margin-left: .5rem; font-weight: 600; font-size: .9rem; white-space: nowrap; }
   .swift { --c: var(--swift); }
   .python { --c: var(--python); }
+  .python-light { --c: var(--python-light); }
   .unit { color: var(--muted); font-size: .9rem; margin-top: .25rem; }
   ul { padding-left: 1.2rem; }
   li { margin: .4rem 0; }
@@ -37,19 +38,15 @@
 <body>
 <main>
 
-<h1>splade-swift vs transformers</h1>
-<p class="lead">How fast can a Mac turn text into SPLADE sparse vectors? We compare splade-swift (MLX) with Hugging Face transformers (PyTorch) on the same Mac GPU.</p>
+<h1>splade-swift vs PyTorch</h1>
+<p class="lead">How fast can a Mac turn text into sparse vectors? We compare splade-swift (MLX) with PyTorch (Hugging Face) on the same Mac GPU, for three models.</p>
 
 <h2>The short version</h2>
 <ul>
-  <li><b>granite-30m:</b> splade-swift is a bit faster, on all three datasets.</li>
-  <li><b>splade-v3:</b> both are on par.</li>
+  <li><b>granite-30m:</b> splade-swift is about 1.5x faster, on all three datasets.</li>
+  <li><b>splade-v3:</b> splade-swift is about 1.25x faster.</li>
+  <li><b>sparseup-v2:</b> splade-swift is about 1.4x faster. That holds against PyTorch code that we wrote to do the same steps in the same order.</li>
 </ul>
-
-<div class="legend">
-  <span class="swift" style="--c: var(--swift)">splade-swift</span>
-  <span class="python" style="--c: var(--python)">transformers</span>
-</div>
 
 <h2>granite-30m</h2>
 <div id="granite"></div>
@@ -57,19 +54,26 @@
 <h2>splade-v3</h2>
 <div id="splade-v3"></div>
 
+<h2>sparseup-v2</h2>
+<div id="sparseup"></div>
+
 <p class="unit">Bars show documents encoded per second. Longer is better.</p>
 
 <h2>What was measured</h2>
 <ul>
   <li>The first 1000 documents of three BEIR datasets: scidocs, fiqa and trec-covid. Each document is its title plus its text.</li>
-  <li>Both sides run in half precision on the Apple GPU.</li>
-  <li>The time includes tokenizing the text.</li>
+  <li>Both sides run on the Apple GPU. granite-30m and splade-v3 use half precision (float16). sparseup-v2 uses bfloat16, the precision it was trained in.</li>
+  <li>Each call encodes 64 documents. Both sides sort them by length and encode them in batches. The time includes tokenizing, and the result ends up on the CPU.</li>
+  <li>For sparseup-v2, both sides use the same batch rule: at most 16 documents and 4096 padded tokens in a batch.</li>
 </ul>
 
-<h2>Why this comparison is tough on splade-swift</h2>
+<h2>Things to know about this comparison</h2>
 <ul>
-  <li>transformers gets texts that we sorted by length by hand. splade-swift gets them in file order and sorts them itself.</li>
-  <li>splade-swift also builds the final sparse vectors (word ids and weights). The transformers script stops at a dense array.</li>
+  <li>For granite-30m and splade-v3, the PyTorch side is the stock sentence-transformers <code>encode</code>. Hand-tuned PyTorch can close part of the gap.</li>
+  <li>sentence-transformers cannot run sparseup-v2, so there are two PyTorch bars. <i>Authors' encode</i> is the model's own code. <i>Optimized torch</i> is our version of the same math: shift, top-12 and max over tokens first, and the log at the end. It is not faster than the authors' code (the two bars are within a few percent), so the gap is not an unfair comparison against slow code.</li>
+  <li>splade-swift also builds the final list of word ids and weights on the CPU.</li>
+  <li>sparseup-v2 reads up to 8192 tokens. granite-30m and splade-v3 stop at 512, so long documents cost sparseup-v2 more.</li>
+  <li>The numbers on this page replace an earlier version. The PyTorch side changed to sentence-transformers' own <code>encode</code>, so the old and new numbers are not comparable.</li>
 </ul>
 
 <h2>Run it yourself</h2>
@@ -80,7 +84,7 @@ xcodebuild -scheme splade_bench -configuration Release -destination 'platform=ma
   -derivedDataPath .build/xcode -clonedSourcePackagesDirPath .build/xcode/SourcePackages
 ./.build/xcode/Build/Products/Release/splade_bench data ./granite-30m ./splade-v3-safetensors ./linkup-sparseup-embed-v2
 
-# transformers
+# PyTorch
 ./scripts/benchmark-python.py data ./granite-30m ./splade-v3-safetensors ./linkup-sparseup-embed-v2</pre>
 
 <hr>
@@ -88,31 +92,52 @@ xcodebuild -scheme splade_bench -configuration Release -destination 'platform=ma
 
 </main>
 <script>
-  // Documents per second: [splade-swift, transformers]
+  // Documents per second, in the order of "series"
   const results = {
     "granite": {
-      "scidocs": [220, 205],
-      "fiqa": [291, 268],
-      "trec-covid": [160, 145],
+      series: ["splade-swift", "sentence-transformers"],
+      data: {
+        "scidocs": [263.7, 176.5],
+        "fiqa": [336.7, 212.8],
+        "trec-covid": [183.2, 133.2],
+      },
     },
     "splade-v3": {
-      "scidocs": [90, 91],
-      "fiqa": [121, 118],
-      "trec-covid": [68, 65],
+      series: ["splade-swift", "sentence-transformers"],
+      data: {
+        "scidocs": [101.4, 81.7],
+        "fiqa": [129.8, 98.7],
+        "trec-covid": [72.2, 60.2],
+      },
+    },
+    "sparseup": {
+      series: ["splade-swift", "PyTorch, optimized torch", "PyTorch, authors' encode"],
+      data: {
+        "scidocs": [57.1, 40.0, 39.3],
+        "fiqa": [69.4, 47.9, 47.1],
+        "trec-covid": [43.6, 30.9, 30.3],
+      },
     },
   };
 
+  const kinds = ["swift", "python", "python-light"];
+
   function bar(kind, value, max) {
     const width = (value / max) * 100;
-    return `<div class="bar ${kind}"><div style="width:${width}%"></div><b>${value}</b></div>`;
+    return `<div class="bar ${kind}"><div style="width:${width}%"></div><b>${value.toFixed(0)}</b></div>`;
   }
 
-  for (const [model, datasets] of Object.entries(results)) {
-    const max = Math.max(...Object.values(datasets).flat());
-    const rows = Object.entries(datasets).map(([name, [swift, python]]) =>
-      `<div class="row"><div class="row-name">${name}</div>${bar("swift", swift, max)}${bar("python", python, max)}</div>`
+  function legend(series) {
+    const items = series.map((name, i) => `<span class="${kinds[i]}">${name}</span>`);
+    return `<div class="legend">${items.join("")}</div>`;
+  }
+
+  for (const [model, { series, data }] of Object.entries(results)) {
+    const max = Math.max(...Object.values(data).flat());
+    const rows = Object.entries(data).map(([name, values]) =>
+      `<div class="row"><div class="row-name">${name}</div>${values.map((v, i) => bar(kinds[i], v, max)).join("")}</div>`
     );
-    document.getElementById(model).innerHTML = rows.join("");
+    document.getElementById(model).innerHTML = legend(series) + rows.join("");
   }
 </script>
 </body>

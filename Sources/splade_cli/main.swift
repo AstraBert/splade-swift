@@ -5,12 +5,14 @@ enum SPLADECLIError: Error {
     case unrecognizedModelName
 }
 
-func convertNameToModelName(s: String) throws -> SPLADEModelName {
+func convertNameToModel(s: String, path: String) throws -> any SparseModel {
     switch s {
         case "spladev3":
-            return SPLADEModelName.spladev3
+            return try SPLADEModel(modelPath: path, modelName: SPLADEModelName.spladev3)
         case "granite":
-            return SPLADEModelName.ibmGranite30mSparse
+            return try SPLADEModel(modelPath: path, modelName: SPLADEModelName.ibmGranite30mSparse)
+        case "sparseupv2":
+            return try SparseUpModel(modelPath: path, modelName: SparseUpModelName.sparseupv2)
         default:
             throw SPLADECLIError.unrecognizedModelName
     }
@@ -27,23 +29,31 @@ func main() async throws {
     if jsonOutput {
         args.removeFirst()
     }
+    let isQuery = args.first == "--query"
+    if isQuery {
+        args.removeFirst()
+    }
     if args.count < 3 {
-        print("Usage: splade_cli [--json] <model_name: 'spladev3' or 'granite'> <model_path> <texts...>")
+        print("Usage: splade_cli [--json] [--query] <model_name: 'spladev3' or 'granite'> <model_path> <texts...>")
         exit(EX_USAGE)
     }
     let modelName = args[0]
-    var name = SPLADEModelName.spladev3
+    let modelPath = args[1]
+    var model: (any SparseModel)? = nil
     do {
-        name = try convertNameToModelName(s: modelName)
+        model = try convertNameToModel(s: modelName, path: modelPath)
     } catch SPLADECLIError.unrecognizedModelName {
         print("Unrecognized model name \(modelName). Valid names are: 'spladev3' and 'granite'")
         exit(EX_USAGE)
     }
-    let modelPath = args[1]
-    var model = try SPLADEModel(modelPath: modelPath, modelName: name)
-    try await model.load()
+    try await model!.load()
     let texts = Array(args[2...])
-    let vectors = try await model.embed(texts: texts)
+    let strategy = if isQuery {
+        EmbeddingStrategy.query
+    } else {
+        EmbeddingStrategy.document
+    }
+    let vectors = try await model!.embed(texts: texts, strategy: strategy)
     if jsonOutput {
         // one entry per text, in order: used by scripts/check-vectors.py
         let output = vectors.map { VectorOutput(indices: $0.indices, values: $0.values) }

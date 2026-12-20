@@ -145,7 +145,7 @@ func isClose(_ a: [Float], _ b: [Float], tolerance: Float = 1e-4) -> Bool {
     do {
         _ = try await model.batchEncode(texts: [])
         Issue.record("batchEncode should throw when there are no texts")
-    } catch SPLADEInferenceError.noTextsToEncode {
+    } catch SparseInferenceError.noTextsToEncode {
         // expected
     } catch {
         Issue.record("wrong error: \(error)")

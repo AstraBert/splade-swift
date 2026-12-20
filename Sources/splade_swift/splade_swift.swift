@@ -537,8 +537,8 @@ public struct RopeParameters: Decodable, Sendable {
     public let sliding_attention: RopeParametersInner
 }
 
-public enum LayerType: Decodable, Sendable {
-    case full_attention, sliding_layer
+public enum LayerType: String, Decodable, Sendable {
+    case full_attention, sliding_attention
 }
 
 public struct SparseUpModelDetails: SparseModelDetails, Decodable, Sendable {
@@ -559,7 +559,7 @@ public struct SparseUpModelDetails: SparseModelDetails, Decodable, Sendable {
     public let vocab_size: Int
     public let global_attn_every_n_layers: Int
     public let layer_types: [LayerType]
-    public let document_max_length: Int
+    public let doc_max_length: Int
     public let query_max_length: Int
 }
 
@@ -592,7 +592,7 @@ public struct SparseUpLayerMapping: Sendable {
             attn_wqkv_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).attn.Wqkv.weight", shape: [details.hidden_size * 3, details.hidden_size]))
             attn_wo_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).attn.Wo.weight", shape: [details.hidden_size, details.hidden_size]))
             mlp_norm_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).mlp_norm.weight", shape: [details.hidden_size]))
-            mlp_wi_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).mlp.Wi.weight", shape: [details.hidden_size * 3, details.hidden_size]))
+            mlp_wi_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).mlp.Wi.weight", shape: [details.intermediate_size * 2, details.hidden_size]))
             mlp_wo_weight.append(ModelLayer(name:"\(modelPrefix).layers.\(i).mlp.Wo.weight", shape: [details.hidden_size, details.intermediate_size]))
         }
         self.attn_norm_weight = attn_norm_weight
@@ -674,37 +674,33 @@ public struct SparseUpModel: SparseModel {
         try _ensureModel()
         let layerMapping = modelConfig.layerMapping!
         let wordTable = model![layerMapping.tok_embeddings_weight.name]!
-        let penalties = computePenaltyArrays(T: input_ids.shape[1], window: modelConfig.details!.hidden_size / modelConfig.details!.num_attention_heads, attentionMask: attention_mask)
+        let windowSize = modelConfig.details!.local_attention / 2
+        let penalties = computePenaltyArrays(T: input_ids.shape[1], window: windowSize, attentionMask: attention_mask, workingPrecision: workingPrecision)
         var x = wordTable[input_ids] // [vocab_size, hidden_size][n_batches, padded_length] -> [n_batches, padded_length, hidden_size]
         x = MLXFast.layerNorm(x, weight: model![layerMapping.norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
         for layer in 0..<modelConfig.details!.num_hidden_layers {
-            x = if layer == 0 {
+            let h = if layer == 0 {
                 // 0 has no normalization for attention
                 x
             } else {
                 MLXFast.layerNorm(x, weight: model![layerMapping.attn_norm_weight[layer].name]!, eps: modelConfig.details!.layer_norm_eps)
             }
-            let penalty = if layer % 3 == 0 {
-                penalties.penaltyFull
+            let layerType = modelConfig.details!.layer_types[layer]
+            let (penalty, ropeBase) = if layerType == .full_attention {
+                (penalties.penaltyFull, modelConfig.details!.rope_parameters.full_attention.rope_theta)
             } else {
-                penalties.penaltyNear
+                (penalties.penaltyNear, modelConfig.details!.rope_parameters.sliding_attention.rope_theta)
             }
-            let qkv = x.matmul(model![layerMapping.attn_wqkv_weight[layer].name]!.T)
+            let qkv = h.matmul(model![layerMapping.attn_wqkv_weight[layer].name]!.T)
             let a = qkv.split(parts: 3, axis: -1)
             var (q, k, v) = (a[0], a[1], a[2])
-            // reshape each matrix from [B, T, hidden_dim] -> [B, T, num_attention_heads, hidden_dim / num_attention_heads] -> transpose [0, 2, 1, 3]
-            q = q.reshaped(q.shape[0], q.shape[1], modelConfig.details!.num_attention_heads, q.shape[3] / modelConfig.details!.num_attention_heads)
+            // reshape each matrix from [B, T, hidden_dim] -> [B, T, num_attention_heads, local_attention / 2] -> transpose [0, 2, 1, 3]
+            q = q.reshaped(q.shape[0], q.shape[1], modelConfig.details!.num_attention_heads, windowSize)
             q = q.transposed(0, 2, 1, 3)
-            k = k.reshaped(k.shape[0], k.shape[1], modelConfig.details!.num_attention_heads, k.shape[3] / modelConfig.details!.num_attention_heads)
+            k = k.reshaped(k.shape[0], k.shape[1], modelConfig.details!.num_attention_heads, windowSize)
             k = k.transposed(0, 2, 1, 3)
-            v = v.reshaped(v.shape[0], v.shape[1], modelConfig.details!.num_attention_heads, v.shape[3] / modelConfig.details!.num_attention_heads)
+            v = v.reshaped(v.shape[0], v.shape[1], modelConfig.details!.num_attention_heads, windowSize)
             v = v.transposed(0, 2, 1, 3)
-            let ropeBase = switch modelConfig.details!.layer_types[layer] {
-                case .full_attention:
-                    modelConfig.details!.rope_parameters.full_attention.rope_theta
-                case .sliding_layer:
-                    modelConfig.details!.rope_parameters.sliding_attention.rope_theta
-            }
             // positional rotation of queries and keys
             q = MLXFast.RoPE(q, dimensions: q.shape[3], traditional: false, base: ropeBase, scale: 1.0, offset: 0)
             k = MLXFast.RoPE(k, dimensions: q.shape[3], traditional: false, base: ropeBase, scale: 1.0, offset: 0)
@@ -714,8 +710,8 @@ public struct SparseUpModel: SparseModel {
             out = out.transposed(0, 2, 1, 3).reshaped(input_ids.shape[0], input_ids.shape[1], modelConfig.details!.hidden_size)
             out = out.matmul(model![layerMapping.attn_wo_weight[layer].name]!.T)
             x = x + out
-            x = MLXFast.layerNorm(x, weight: model![layerMapping.mlp_norm_weight[layer].name], bias: nil, eps: modelConfig.details!.layer_norm_eps)
-            let both = x.matmul(model![layerMapping.mlp_wi_weight[layer].name]!.T)
+            let h2 = MLXFast.layerNorm(x, weight: model![layerMapping.mlp_norm_weight[layer].name], bias: nil, eps: modelConfig.details!.layer_norm_eps)
+            let both = h2.matmul(model![layerMapping.mlp_wi_weight[layer].name]!.T)
             let bothSplit = both.split(parts: 2, axis: -1)
             let (signal, gate) = (bothSplit[0], bothSplit[1])
             let feedOut = (gelu(signal) * gate).matmul(model![layerMapping.mlp_wo_weight[layer].name]!.T)
@@ -727,25 +723,34 @@ public struct SparseUpModel: SparseModel {
     public mutating func sparseVectors(hidden x: MLXArray, attention_mask: MLXArray, strategy: EmbeddingStrategy) throws -> [SparseVector] {
         let layerMapping = modelConfig.layerMapping!
         let wordTable = model![layerMapping.tok_embeddings_weight.name]!
-        var h = MLXFast.layerNorm(x, weight: model![layerMapping.final_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
-        h = gelu(h.matmul(model![layerMapping.head_dense_weight.name]!))
-        h = MLXFast.layerNorm(h, weight: model![layerMapping.head_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
-        let scores = addMM(model![layerMapping.decoder_bias.name]!, h, wordTable.T)
-        var s = maximum(scores - modelConfig.details!.logit_shift, 0)
-        // keep only the 12 biggest values of each token
-        let cut = top(s, k: modelConfig.details!.position_top_k, axis: -1).min(axis: -1, keepDims: true)
-        // everything below the cut becomes 0
-        s = s * (s .>= cut)
         let n = switch strategy {
             case .query:
                 queryPrefixTokens!
             case .document:
                 docPrefixTokens!
         }
-        // exclude the prefix tokens
-        let counted = attention_mask[0..., 1...1+n]
-        s = s * counted[0..., 0..., .newAxis]
-        let result = log(1 + s.max(axis: 1)) // best score per word over all tokens -> apply log -> [B, vocab_size]
+        // exclude the prefix tokens (set them to 0)
+        let counted = concatenated([
+              attention_mask[0..., ..<1],
+              MLXArray.zeros(like: attention_mask[0..., 1..<(1 + n)]),
+              attention_mask[0..., (1 + n)...],
+          ], axis: 1).asType(workingPrecision.toMlxDtype())
+        var best = MLX.zeros([x.shape[0], modelConfig.details!.vocab_size])
+        for start in stride(from: 0, through: x.shape[1], by: 512) {
+            let piece = x[0..., start..<start+512]
+            var h = MLXFast.layerNorm(piece, weight: model![layerMapping.final_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
+            h = gelu(h.matmul(model![layerMapping.head_dense_weight.name]!.T))
+            h = MLXFast.layerNorm(h, weight: model![layerMapping.head_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
+            let scores = addMM(model![layerMapping.decoder_bias.name]!, h, wordTable.T)
+            var s = maximum(scores - modelConfig.details!.logit_shift, 0)
+            // keep only the `position_top_k` biggest values of each token
+            let cut = top(s, k: modelConfig.details!.position_top_k, axis: -1).min(axis: -1, keepDims: true)
+            // everything below the cut becomes 0
+            s = s * (s .>= cut)
+            s = s * counted[0..., 0..., .newAxis]
+            best = maximum(best, s.max(axis: 1).asType(.float32))
+        }
+        let result = log(1 + best) // best score per word over all tokens -> apply log -> [B, vocab_size]
         var folded = MLXArray.zeros(result.shape)
         folded = folded.at[0..., model![layerMapping.vocab_fold_index.name]!].maximum(result)
 
@@ -768,7 +773,6 @@ public struct SparseUpModel: SparseModel {
         return all_vectors
     }
 
-    // here strategy is ignored, the models don't have prefixes
     public mutating func embed(texts: [String], strategy: EmbeddingStrategy) async throws -> [SparseVector] {
         try await load()
         let prefix = switch strategy {
@@ -781,13 +785,13 @@ public struct SparseUpModel: SparseModel {
             case .query:
                 modelConfig.details!.query_max_length
             case .document:
-                modelConfig.details!.document_max_length
+                modelConfig.details!.doc_max_length
         }
         let prefixed = texts.map { (t) -> String in
             if t.starts(with: prefix) {
                 return t
             } else {
-                return prefix + t
+                return prefix + " " + t
             }
         }
         let all_ids = try await tokenize(texts: prefixed)
@@ -804,7 +808,7 @@ public struct SparseUpModel: SparseModel {
     }
 }
 
-func computePenaltyArrays(T: Int, window: Int, attentionMask: MLXArray) -> (penaltyFull: MLXArray, penaltyNear: MLXArray) {
+func computePenaltyArrays(T: Int, window: Int, attentionMask: MLXArray, workingPrecision: WorkingPrecision) -> (penaltyFull: MLXArray, penaltyNear: MLXArray) {
     // position of the token that looks around to find other tokens in its window
     let i = MLXArray.arange(T)[0..., .newAxis] // [T, 1]
     // position of the tokens that might fall within the window
@@ -820,8 +824,8 @@ func computePenaltyArrays(T: Int, window: Int, attentionMask: MLXArray) -> (pena
 
     // 0 where allowed, very negative where not -> feeds into softmax, that trasnforms
     // into 0 whatever is very negative
-    let penaltyFull = which(allowedFull, 0, -1e4)
-    let penaltyNear = which(allowedNear, 0, -1e4)
+    let penaltyFull = which(allowedFull, 0, Float(-1e4)).asType(workingPrecision.toMlxDtype())
+    let penaltyNear = which(allowedNear, 0, Float(-1e4)).asType(workingPrecision.toMlxDtype())
 
     return (penaltyFull, penaltyNear)
 }

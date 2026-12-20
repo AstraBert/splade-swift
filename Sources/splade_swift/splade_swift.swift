@@ -655,7 +655,9 @@ public struct SparseUpModel: SparseModel {
         if workingPrecision != nil {
             self.workingPrecision = workingPrecision!
         }
-        self.keepBestCompiled = compile(shapeless: true, keepBest)
+        let shift = Float(self.modelConfig.details!.logit_shift)
+        self.keepBestCompiled = compile(shapeless: true) { keepBest(scores: $0,
+        cutRaw: $1, counted: $2, shift: shift) }
     }
 
     public mutating func _ensureTokenizer() async throws {
@@ -746,7 +748,7 @@ public struct SparseUpModel: SparseModel {
             h = MLXFast.layerNorm(h, weight: model![layerMapping.head_norm_weight.name]!, bias: nil, eps: modelConfig.details!.layer_norm_eps)
             let scores = addMM(model![layerMapping.decoder_bias.name]!, h, wordTable.T)
             let cutRaw = top(scores, k: modelConfig.details!.position_top_k, axis: -1).min(axis: -1, keepDims: true)
-            let s = keepBestCompiled(scores - modelConfig.details!.logit_shift, cutRaw - modelConfig.details!.logit_shift, counted[0..., start..<end, .newAxis])
+            let s = keepBestCompiled(scores, cutRaw, counted[0..., start..<end, .newAxis])
             best = maximum(best, s.max(axis: 1).asType(.float32))
         }
         let result = log(1 + best) // best score per word over all tokens -> apply log -> [B, vocab_size]
@@ -831,9 +833,9 @@ func computePenaltyArrays(T: Int, window: Int, attentionMask: MLXArray, workingP
 
 // scores and cutRaw must be sent already shifted,
 // and counted must be sent as already shrank
-func keepBest(scores: MLXArray, cutRaw: MLXArray, counted: MLXArray) -> MLXArray {
-    var s = maximum(scores, 0)
-    var cut = maximum(cutRaw, 0)
+func keepBest(scores: MLXArray, cutRaw: MLXArray, counted: MLXArray, shift: Float) -> MLXArray {
+    var s = maximum(scores - shift, 0)
+    var cut = maximum(cutRaw - shift, 0)
     cut = which(counted .> 0, cut, Float.infinity)
     s = which(s .>= cut, s, 0)
     return s
